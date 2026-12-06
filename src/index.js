@@ -54,12 +54,19 @@ const ADMIN_TABLES = Object.freeze({
   paper_orders: Object.freeze({ primaryKey: "id", keyType: "string", label: "Orders" }),
   paper_positions: Object.freeze({ primaryKey: "id", keyType: "string", label: "Positions" }),
   paper_trades: Object.freeze({ primaryKey: "id", keyType: "string", label: "Trades" }),
-  paper_events: Object.freeze({ primaryKey: "id", keyType: "number", label: "Events" })
+  paper_events: Object.freeze({ primaryKey: "id", keyType: "number", label: "Events" }),
+  exchange_order_attempts: Object.freeze({
+    primaryKey: "id",
+    keyType: "string",
+    label: "Demo order attempts",
+    orderBy: "created_at"
+  })
 });
 const ADMIN_API_PATHS = new Set([
   "/api/admin/tables",
   "/api/admin/table",
-  "/api/admin/row"
+  "/api/admin/row",
+  "/api/runtime/control"
 ]);
 
 function paperStrategyKey(strategy) {
@@ -233,6 +240,26 @@ function validateDeltaDemoOrder(body) {
   };
 }
 
+async function storeExchangeOrderAttempt(stub, origin, method, attempt) {
+  const response = await stub.fetch(
+    new Request(origin + "/exchange-order-attempt", {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(attempt)
+    })
+  );
+  if (!response.ok) {
+    throw new Error(`Order attempt log request failed with HTTP ${response.status}`);
+  }
+}
+
+function exchangeOrderResponse(value, status, attemptId, logStatus) {
+  return jsonResponse(value, status, {
+    "x-order-attempt-id": attemptId,
+    "x-order-log-status": logStatus
+  });
+}
+
 function adminSessionCookie(value, request, maxAge) {
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
   return `${ADMIN_SESSION_COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
@@ -300,10 +327,6 @@ export default {
       if (!request.headers.get("content-type")?.includes("application/json")) {
         return jsonResponse({ error: "Expected application/json" }, 415);
       }
-      const apiKey = env.DELTA_DEMO_API_KEY?.trim();
-      if (!apiKey) {
-        return jsonResponse({ error: "Delta demo API key is not configured on this Worker" }, 503);
-      }
       let body;
       try {
         body = await request.json();
@@ -313,6 +336,51 @@ export default {
       const validation = validateDeltaDemoOrder(body);
       if (!validation.order) {
         return jsonResponse({ error: validation.error }, 400);
+      }
+
+      const attemptId = crypto.randomUUID();
+      const orderStore = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
+      try {
+        await storeExchangeOrderAttempt(orderStore, url.origin, "POST", {
+          id: attemptId,
+          order: validation.order
+        });
+      } catch (error) {
+        console.error("Could not create Delta demo order attempt record", error);
+        return jsonResponse(
+          { error: "Could not record the order attempt; no order was sent" },
+          503
+        );
+      }
+
+      let logStatus = "saved";
+      const finalizeAttempt = async result => {
+        try {
+          await storeExchangeOrderAttempt(orderStore, url.origin, "PATCH", {
+            id: attemptId,
+            ...result
+          });
+        } catch (error) {
+          logStatus = "incomplete";
+          console.error("Could not finalize Delta demo order attempt record", error);
+        }
+      };
+
+      const apiKey = env.DELTA_DEMO_API_KEY?.trim();
+      if (!apiKey) {
+        const error = "Delta demo API key is not configured on this Worker";
+        await finalizeAttempt({
+          status: "error",
+          http_status: null,
+          response_payload: null,
+          error_message: error
+        });
+        return exchangeOrderResponse(
+          { error, attemptId },
+          503,
+          attemptId,
+          logStatus
+        );
       }
 
       let upstream;
@@ -328,25 +396,77 @@ export default {
         });
       } catch (error) {
         console.error("Delta demo order placement request failed", error);
-        return jsonResponse({ error: "Unable to reach the Delta demo order gateway" }, 502);
+        await finalizeAttempt({
+          status: "unknown",
+          http_status: null,
+          response_payload: null,
+          error_message: error instanceof Error ? error.message : "Gateway request failed"
+        });
+        return exchangeOrderResponse(
+          { error: "Gateway request failed; order outcome may be unknown", attemptId },
+          502,
+          attemptId,
+          logStatus
+        );
+      }
+
+      let responseText;
+      try {
+        responseText = await upstream.text();
+      } catch (error) {
+        await finalizeAttempt({
+          status: "unknown",
+          http_status: upstream.status,
+          response_payload: null,
+          error_message: error instanceof Error
+            ? error.message
+            : "Could not read the gateway response"
+        });
+        return exchangeOrderResponse(
+          { error: "Could not read gateway response; order outcome may be unknown", attemptId },
+          502,
+          attemptId,
+          logStatus
+        );
       }
 
       let responseBody;
+      let invalidJson = false;
       try {
-        responseBody = await upstream.json();
+        responseBody = JSON.parse(responseText);
       } catch {
-        return jsonResponse(
-          { error: "Delta demo order gateway returned an invalid response" },
-          502
+        invalidJson = true;
+      }
+      const success = upstream.ok && !invalidJson && responseBody?.success === true;
+      const errorMessage = success
+        ? null
+        : invalidJson
+          ? "Gateway returned a non-JSON response"
+          : `Gateway returned success=${String(responseBody?.success)} with HTTP ${upstream.status}`;
+      await finalizeAttempt({
+        status: success ? "success" : "error",
+        http_status: upstream.status,
+        response_payload: responseText,
+        error_message: errorMessage
+      });
+
+      if (invalidJson) {
+        return exchangeOrderResponse(
+          { error: "Delta demo order gateway returned an invalid response", attemptId },
+          502,
+          attemptId,
+          logStatus
         );
       }
-      if (!upstream.ok || responseBody?.success !== true) {
-        return jsonResponse(
+      if (!upstream.ok || !success) {
+        return exchangeOrderResponse(
           responseBody,
-          upstream.ok ? 502 : upstream.status
+          upstream.ok ? 502 : upstream.status,
+          attemptId,
+          logStatus
         );
       }
-      return jsonResponse(responseBody, upstream.status);
+      return exchangeOrderResponse(responseBody, upstream.status, attemptId, logStatus);
     }
 
     if (url.pathname === "/login") {
@@ -393,6 +513,14 @@ export default {
       }
       const stub = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
       return stub.fetch(new Request(url.origin + url.pathname.replace("/api", "") + url.search, request));
+    }
+
+    if (url.pathname === "/api/runtime/status") {
+      if (request.method !== "GET") {
+        return jsonResponse({ error: "Method not allowed" }, 405, { allow: "GET" });
+      }
+      const stub = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
+      return stub.fetch(new Request(url.origin + "/runtime-status", request));
     }
 
     if (url.pathname === "/api/candles") {
@@ -546,6 +674,8 @@ export class BtcLtpDurableObject {
   constructor(state) {
     this.state = state;
     this.sql = state.storage.sql;
+    this.engineEnabled = false;
+    this.engineEnabledPromise = null;
     this.clients = new Set();
     this.paperClients = new Set();
     this.paperRevision = 0;
@@ -595,6 +725,104 @@ export class BtcLtpDurableObject {
   async fetch(request) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/exchange-order-attempt") {
+      if (request.method !== "POST" && request.method !== "PATCH") {
+        return jsonResponse({ error: "Method not allowed" }, 405);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "Expected a JSON body" }, 400);
+      }
+      if (typeof body?.id !== "string" || !body.id || body.id.length > 64) {
+        return jsonResponse({ error: "Invalid attempt id" }, 400);
+      }
+      if (request.method === "POST") {
+        if (!body.order || typeof body.order !== "object" || Array.isArray(body.order)) {
+          return jsonResponse({ error: "Invalid order payload" }, 400);
+        }
+        const now = Date.now();
+        this.sql.exec(
+          `INSERT INTO exchange_order_attempts (
+            id, request_payload, status, created_at, updated_at
+          ) VALUES (?, ?, 'submitting', ?, ?)`,
+          body.id,
+          JSON.stringify(body.order),
+          now,
+          now
+        );
+        return jsonResponse({ id: body.id, status: "submitting" }, 201);
+      }
+
+      const validStatuses = new Set(["success", "error", "unknown"]);
+      if (
+        !validStatuses.has(body.status) ||
+        (body.http_status !== null &&
+          (!Number.isSafeInteger(body.http_status) ||
+            body.http_status < 100 || body.http_status > 599)) ||
+        (body.response_payload !== null && typeof body.response_payload !== "string") ||
+        (body.error_message !== null && typeof body.error_message !== "string")
+      ) {
+        return jsonResponse({ error: "Invalid attempt result" }, 400);
+      }
+      const updated = this.sql.exec(
+        `UPDATE exchange_order_attempts
+         SET status = ?, http_status = ?, response_payload = ?,
+             error_message = ?, updated_at = ?
+         WHERE id = ? AND status = 'submitting'`,
+        body.status,
+        body.http_status,
+        body.response_payload,
+        body.error_message,
+        Date.now(),
+        body.id
+      ).rowsWritten;
+      if (!updated) return jsonResponse({ error: "Order attempt not found or already finalized" }, 404);
+      return jsonResponse({ id: body.id, status: body.status });
+    }
+
+    if (url.pathname === "/runtime-status") {
+      if (request.method !== "GET") {
+        return jsonResponse({ error: "Method not allowed" }, 405);
+      }
+      const enabled = await this.getEngineEnabled();
+      return jsonResponse({
+        enabled,
+        feed: enabled
+          ? this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting"
+          : "off",
+        ltp: this.latest?.ltp ?? null
+      });
+    }
+
+    if (url.pathname === "/runtime/control") {
+      if (request.method !== "POST") {
+        return jsonResponse({ error: "Method not allowed" }, 405);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ error: "Expected a JSON body" }, 400);
+      }
+      if (typeof body?.enabled !== "boolean") {
+        return jsonResponse({ error: "enabled must be a boolean" }, 400);
+      }
+      await this.setEngineEnabled(body.enabled);
+      if (body.enabled) {
+        await this.ensureConnected();
+      } else {
+        await this.stopEngine();
+      }
+      return jsonResponse({
+        enabled: this.engineEnabled,
+        feed: this.engineEnabled
+          ? this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting"
+          : "off"
+      });
+    }
+
     if (url.pathname === "/admin/tables") {
       if (request.method !== "GET") {
         return jsonResponse({ error: "Method not allowed" }, 405);
@@ -634,7 +862,9 @@ export class BtcLtpDurableObject {
         .toArray()
         .map(column => column.name);
       const rows = this.sql.exec(
-        `SELECT * FROM ${tableName} ORDER BY ${config.primaryKey} DESC LIMIT ? OFFSET ?`,
+        `SELECT * FROM ${tableName}
+         ORDER BY ${config.orderBy ?? config.primaryKey} DESC, ${config.primaryKey} DESC
+         LIMIT ? OFFSET ?`,
         limit,
         offset
       ).toArray();
@@ -737,12 +967,21 @@ export class BtcLtpDurableObject {
     }
 
     if (url.pathname === "/ltp") {
-      this.ensureConnected().catch(error => console.error("Paper engine startup failed", error));
-      return jsonResponse(this.latest ?? { symbol: "BTCUSD", status: "connecting" });
+      const enabled = await this.getEngineEnabled();
+      if (enabled) {
+        this.ensureConnected().catch(error => console.error("Paper engine startup failed", error));
+      }
+      return jsonResponse({
+        ...(this.latest ?? { symbol: "BTCUSD" }),
+        enabled,
+        status: !enabled
+          ? "off"
+          : this.socket?.readyState === WebSocket.OPEN ? "live" : "connecting"
+      });
     }
 
     if (url.pathname === "/paper-state") {
-      await this.ensureConnected();
+      if (await this.getEngineEnabled()) await this.ensureConnected();
       return jsonResponse(this.getPaperState());
     }
 
@@ -949,6 +1188,16 @@ export class BtcLtpDurableObject {
         details TEXT NOT NULL,
         created_at INTEGER NOT NULL
       )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS exchange_order_attempts (
+        id TEXT PRIMARY KEY,
+        request_payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        http_status INTEGER,
+        response_payload TEXT,
+        error_message TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`);
     const tradeColumns = this.sql.exec("PRAGMA table_info(paper_trades)").toArray();
     if (!tradeColumns.some(column => column.name === "exit_reason")) {
       this.sql.exec(
@@ -1015,14 +1264,36 @@ export class BtcLtpDurableObject {
     ).toArray()[0];
   }
 
+  async getEngineEnabled() {
+    if (!this.engineEnabledPromise) {
+      this.engineEnabledPromise = this.state.storage.get("engineEnabled").then(value => {
+        this.engineEnabled = value === true;
+        return this.engineEnabled;
+      });
+    }
+    return this.engineEnabledPromise;
+  }
+
+  async setEngineEnabled(enabled) {
+    const current = await this.getEngineEnabled();
+    if (current === enabled) return;
+    await this.state.storage.put("engineEnabled", enabled);
+    this.engineEnabled = enabled;
+    this.engineEnabledPromise = Promise.resolve(enabled);
+  }
+
   async ensureConnected() {
+    if (!await this.getEngineEnabled()) return;
     if (this.startPromise) return this.startPromise;
 
     this.startPromise = (async () => {
+      if (!this.engineEnabled) return;
       if (!this.latest || Date.now() - this.lastLtpUpdatedAt > 30_000) {
         await this.loadInitialTicker();
       }
+      if (!this.engineEnabled) return;
       for (const strategy of PAPER_STRATEGIES) {
+        if (!this.engineEnabled) return;
         const strategyRuntime = this.strategyRuntimeCache.get(paperStrategyKey(strategy));
         if (
           !strategyRuntime.last_swing_refresh_at ||
@@ -1031,13 +1302,22 @@ export class BtcLtpDurableObject {
           await this.refreshPaperLevels(strategy);
         }
       }
+      if (!this.engineEnabled) return;
       if (this.socket?.readyState !== WebSocket.OPEN && !this.reconnectTimer) {
         await this.connectWebSocket();
       }
+      if (!this.engineEnabled) return;
       if (!this.alarmScheduled) {
         const existingAlarm = await this.state.storage.getAlarm();
+        if (!this.engineEnabled) return;
         if (existingAlarm === null) {
           await this.state.storage.setAlarm(Date.now() + PAPER_ALARM_MS);
+        }
+        if (!this.engineEnabled) {
+          if (await this.state.storage.getAlarm() !== null) {
+            await this.state.storage.deleteAlarm();
+          }
+          return;
         }
         this.alarmScheduled = true;
       }
@@ -1048,6 +1328,47 @@ export class BtcLtpDurableObject {
     } finally {
       this.startPromise = null;
     }
+  }
+
+  async stopEngine() {
+    if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.keepAliveTimer = null;
+    this.reconnectTimer = null;
+
+    const socket = this.socket;
+    this.socket = null;
+    if (
+      socket &&
+      (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+    ) {
+      try {
+        socket.close(1000, "Engine disabled");
+      } catch (error) {
+        console.error("Could not close Delta WebSocket after disabling engine", error);
+      }
+    }
+
+    this.alarmScheduled = false;
+
+    const latest = {
+      ...(this.latest ?? {}),
+      symbol: "BTCUSD",
+      status: "off",
+      enabled: false
+    };
+    await this.closeSseClients(
+      this.clients,
+      `data: ${JSON.stringify(latest)}\n\n`
+    );
+    await this.closeSseClients(
+      this.paperClients,
+      `data: ${JSON.stringify(this.paperStateSnapshot())}\n\n`
+    );
+    if (await this.state.storage.getAlarm() !== null) {
+      await this.state.storage.deleteAlarm();
+    }
+    this.flushRuntimeSnapshot(Date.now());
   }
 
   async loadInitialTicker() {
@@ -1067,6 +1388,7 @@ export class BtcLtpDurableObject {
         console.error("Delta REST bootstrap returned no BTCUSD ticker");
         return;
       }
+      if (!this.engineEnabled) return;
       this.updateTicker(body.result);
     } catch (error) {
       console.error("Delta REST bootstrap failed", error);
@@ -1075,6 +1397,7 @@ export class BtcLtpDurableObject {
 
   async connectWebSocket() {
     if (
+      !this.engineEnabled ||
       this.socket?.readyState === WebSocket.OPEN ||
       this.socket?.readyState === WebSocket.CONNECTING
     ) return;
@@ -2019,7 +2342,10 @@ export class BtcLtpDurableObject {
 
     return {
       mode: "PAPER ONLY",
-      feed: this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting",
+      enabled: this.engineEnabled,
+      feed: !this.engineEnabled
+        ? "off"
+        : this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting",
       symbol: "BTCUSD",
       ltp,
       strategy: {
@@ -2066,6 +2392,10 @@ export class BtcLtpDurableObject {
 
   async alarm() {
     this.alarmScheduled = false;
+    if (!await this.getEngineEnabled()) {
+      await this.stopEngine();
+      return;
+    }
     await this.ensureConnected();
     this.flushRuntimeSnapshot(Date.now());
   }
@@ -2094,8 +2424,11 @@ export class BtcLtpDurableObject {
     return {
       type: "paper-state",
       revision: this.paperRevision,
+      enabled: this.engineEnabled,
       ltp,
-      feed: this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting",
+      feed: !this.engineEnabled
+        ? "off"
+        : this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting",
       pendingOrders: [...this.pendingEntryCache.values()],
       openPositions
     };
@@ -2109,34 +2442,65 @@ export class BtcLtpDurableObject {
     }
   }
 
-  createSseResponse(
+  async closeSseClients(clients, finalMessage) {
+    await Promise.all([...clients].map(async send => {
+      await send(finalMessage);
+      await send.close();
+    }));
+  }
+
+  async createSseResponse(
     request,
     clients = this.clients,
     initialData = this.latest ?? { symbol: "BTCUSD", status: "connecting" }
   ) {
+    const enabled = await this.getEngineEnabled();
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
     const encoder = new TextEncoder();
     let closed = false;
 
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      clients.delete(send);
+      try {
+        await writer.close();
+      } catch {
+        return;
+      }
+    };
     const send = async text => {
       if (closed) return;
       try {
         await writer.write(encoder.encode(text));
       } catch {
-        closed = true;
-        clients.delete(send);
+        await close();
       }
     };
+    send.close = close;
 
-    clients.add(send);
-    send(`retry: 3000\n\ndata: ${JSON.stringify(initialData)}\n\n`);
-    this.ensureConnected().catch(error => console.error("Paper engine startup failed", error));
+    const data = clients === this.paperClients
+      ? this.paperStateSnapshot()
+      : enabled
+        ? initialData
+        : {
+          ...(this.latest ?? {}),
+          symbol: "BTCUSD",
+          status: "off",
+          enabled: false
+        };
+    const initialMessage = `retry: 3000\n\ndata: ${JSON.stringify(data)}\n\n`;
+    if (enabled) {
+      clients.add(send);
+      send(initialMessage);
+      this.ensureConnected().catch(error => console.error("Paper engine startup failed", error));
+    } else {
+      send(initialMessage).then(close);
+    }
 
     request.signal?.addEventListener("abort", () => {
-      closed = true;
-      clients.delete(send);
-      writer.close().catch(() => {});
+      close();
     });
 
     return new Response(readable, {
@@ -2164,7 +2528,7 @@ export class BtcLtpDurableObject {
   }
 
   scheduleReconnect() {
-    if (this.reconnectTimer) return;
+    if (!this.engineEnabled || this.reconnectTimer) return;
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
     this.keepAliveTimer = null;
     const socket = this.socket;
@@ -2230,6 +2594,12 @@ const INDEX_HTML = `<!doctype html>
     .badge { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: #f5b642; box-shadow: 0 0 14px currentColor; }
     .dot.live { background: #52d9a2; color: #52d9a2; }
+    .engine-control { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 24px; padding: 14px; border: 1px solid #ffffff20; border-radius: 12px; }
+    .engine-control small { display: block; margin-top: 5px; color: #a9bdd3; }
+    button { border: 1px solid #ffffff30; border-radius: 8px; padding: 9px 13px; background: #18324d; color: #eef6ff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #control-message { min-height: 1.4em; color: #ff9a9a; font-size: 13px; }
+    #login-link { color: #85c7ff; }
   </style>
 </head>
 <body>
@@ -2237,6 +2607,15 @@ const INDEX_HTML = `<!doctype html>
     <div class="eyebrow">Delta Exchange</div>
     <h1>BTCUSD Perpetual LTP</h1>
     <nav><a href="/">Live price</a><a href="/candles">Last 24 hours · 1 minute</a><a href="/paper">Paper trades</a><a href="/database">SQLite data</a></nav>
+    <div class="engine-control">
+      <div>
+        <strong id="engine-state">Checking engine…</strong>
+        <small>Off pauses the live feed and paper engine.</small>
+      </div>
+      <button id="engine-toggle" type="button" disabled>Checking…</button>
+    </div>
+    <p id="control-message" role="status"></p>
+    <a id="login-link" href="/login" hidden>Sign in to control the engine</a>
     <p class="ltp" id="ltp">Connecting...</p>
     <div class="meta">
       <span id="mark"></span>
@@ -2248,10 +2627,38 @@ const INDEX_HTML = `<!doctype html>
     const mark = document.querySelector("#mark");
     const status = document.querySelector("#status");
     const dot = document.querySelector("#dot");
-    const source = new EventSource("/events");
+    const engineState = document.querySelector("#engine-state");
+    const engineToggle = document.querySelector("#engine-toggle");
+    const controlMessage = document.querySelector("#control-message");
+    const loginLink = document.querySelector("#login-link");
+    let engineEnabled = false;
+    let source = null;
 
-    source.onmessage = event => {
+    function setEngineEnabled(enabled, feed = enabled ? "connecting" : "off") {
+      engineEnabled = enabled;
+      engineState.textContent = enabled ? "Engine is on" : "Engine is off";
+      engineToggle.textContent = enabled ? "Turn off" : "Turn on";
+      status.textContent = enabled ? feed : "Off";
+      if (enabled && !source) {
+        source = new EventSource("/events");
+        source.onmessage = handleFeedMessage;
+        source.onerror = () => {
+          status.textContent = engineEnabled ? "Reconnecting" : "Off";
+          dot.classList.remove("live");
+        };
+      } else if (!enabled && source) {
+        source.close();
+        source = null;
+        dot.classList.remove("live");
+      }
+    }
+
+    function handleFeedMessage(event) {
       const data = JSON.parse(event.data);
+      if (data.enabled === false || data.status === "off") {
+        setEngineEnabled(false);
+        return;
+      }
       if (typeof data.ltp === "number") {
         ltp.textContent = "$" + data.ltp.toLocaleString("en-US", {
           minimumFractionDigits: 2,
@@ -2263,12 +2670,46 @@ const INDEX_HTML = `<!doctype html>
       } else {
         status.textContent = "Connecting";
       }
-    };
+    }
 
-    source.onerror = () => {
-      status.textContent = "Reconnecting";
-      dot.classList.remove("live");
-    };
+    async function loadEngineStatus() {
+      try {
+        const response = await fetch("/api/runtime/status", { cache: "no-store" });
+        const state = await response.json();
+        if (!response.ok) throw new Error(state.error || "Could not read engine status");
+        setEngineEnabled(state.enabled, state.feed);
+      } catch (error) {
+        engineState.textContent = "Engine status unavailable";
+        controlMessage.textContent = error.message;
+      } finally {
+        engineToggle.disabled = false;
+      }
+    }
+
+    engineToggle.addEventListener("click", async () => {
+      engineToggle.disabled = true;
+      controlMessage.textContent = "";
+      loginLink.hidden = true;
+      try {
+        const response = await fetch("/api/runtime/control", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ enabled: !engineEnabled })
+        });
+        const state = await response.json();
+        if (!response.ok) {
+          if (response.status === 401) loginLink.hidden = false;
+          throw new Error(state.error || "Could not change engine state");
+        }
+        setEngineEnabled(state.enabled, state.feed);
+      } catch (error) {
+        controlMessage.textContent = error.message;
+      } finally {
+        engineToggle.disabled = false;
+      }
+    });
+
+    loadEngineStatus();
   </script>
 </body>
 </html>`;
@@ -2739,6 +3180,11 @@ const PAPER_HTML = `<!doctype html>
       const state = JSON.parse(event.data);
       if (state.type !== "paper-state") return;
       updateLivePaperState(state);
+      if (state.enabled === false) {
+        setText("#updated", "Engine paused");
+        paperEvents.close();
+        return;
+      }
       setText("#updated", "Live · " + new Date().toLocaleTimeString());
       if (
         lastPaperRevision !== null &&
