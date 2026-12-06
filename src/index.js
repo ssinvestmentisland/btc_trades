@@ -2,9 +2,12 @@ import { findLiquiditySwings } from "../liquidity-swings-indicator.js";
 
 const DELTA_API = "https://api.india.delta.exchange";
 const DELTA_WS = "wss://public-socket.india.delta.exchange";
+const DELTA_DEMO_PRIVATE_WS = "wss://socket-ind.testnet.deltaex.org";
 const DELTA_DEMO_ORDER_API = "https://trade.brinto.in/api/delta-demo/orders";
 const DELTA_DEMO_PRODUCT_ID = 84;
 const DELTA_DEMO_MAX_ORDER_SIZE = 118;
+const MIN_INITIAL_STOP_LOSS_PERCENT = 0.05;
+const CROSSED_STOP_REBASE_BUFFER_PERCENT = 0.02;
 const PAPER_CONFIG = Object.freeze({
   positionSizeBtc: 0.118,
   contractSizeBtc: 0.001,
@@ -26,16 +29,22 @@ const PAPER_STRATEGIES = Object.freeze([
     breakEvenAtPercent: null,
     trailingStartAtPercent: 0.2,
     trailingDistancePercent: 0.2,
+    candleBreakevenAtPercent: 0.2,
     candleTrailingStartAtPercent: 0.4,
-    fixedInitialStopLossPercent: 0.25
+    candleProfitLockAtPercent: 1,
+    candleProfitLockToPercent: 0.85,
+    maxInitialStopLossPercent: 0.2
   })
 ]);
 const LEGACY_PAPER_STRATEGIES = Object.freeze([
   Object.freeze({
     ...PAPER_STRATEGIES[1],
     pivotLookback: 7,
+    candleBreakevenAtPercent: undefined,
     candleTrailingStartAtPercent: undefined,
-    fixedInitialStopLossPercent: undefined
+    candleProfitLockAtPercent: undefined,
+    candleProfitLockToPercent: undefined,
+    maxInitialStopLossPercent: undefined
   })
 ]);
 const DEFAULT_PAPER_STRATEGY = PAPER_STRATEGIES[0];
@@ -66,7 +75,8 @@ const ADMIN_API_PATHS = new Set([
   "/api/admin/tables",
   "/api/admin/table",
   "/api/admin/row",
-  "/api/runtime/control"
+  "/api/runtime/control",
+  "/api/order-updates/connection"
 ]);
 
 function paperStrategyKey(strategy) {
@@ -136,6 +146,24 @@ async function signAdminSession(token, expiresAt) {
   return new Uint8Array(signature);
 }
 
+async function signDeltaWebSocketAuth(apiSecret, timestamp) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(apiSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`GET${timestamp}/live`)
+  );
+  return Array.from(new Uint8Array(signature), byte =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+}
+
 async function adminSessionMatches(request, expectedToken) {
   const cookie = (request.headers.get("cookie") ?? "")
     .split(";")
@@ -170,6 +198,7 @@ function validateDeltaDemoOrder(body) {
   const allowedFields = new Set([
     "product_id",
     "product_symbol",
+    "client_order_id",
     "size",
     "side",
     "order_type",
@@ -186,6 +215,14 @@ function validateDeltaDemoOrder(body) {
   }
   if (Object.keys(body).some(key => !allowedFields.has(key))) {
     return { error: "Order contains unsupported fields" };
+  }
+  if (
+    body.client_order_id !== undefined &&
+    (typeof body.client_order_id !== "string" ||
+      body.client_order_id.length === 0 ||
+      body.client_order_id.length > 64)
+  ) {
+    return { error: "client_order_id must be a non-empty string of at most 64 characters" };
   }
   if (body.product_id !== DELTA_DEMO_PRODUCT_ID || body.product_symbol !== "BTCUSD") {
     return { error: "Only the BTCUSD demo product (id 84) is supported" };
@@ -226,6 +263,9 @@ function validateDeltaDemoOrder(body) {
     order: {
       product_id: body.product_id,
       product_symbol: body.product_symbol,
+      ...(body.client_order_id === undefined
+        ? {}
+        : { client_order_id: body.client_order_id }),
       size: body.size,
       side: body.side,
       order_type: body.order_type,
@@ -240,17 +280,118 @@ function validateDeltaDemoOrder(body) {
   };
 }
 
-async function storeExchangeOrderAttempt(stub, origin, method, attempt) {
-  const response = await stub.fetch(
-    new Request(origin + "/exchange-order-attempt", {
-      method,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(attempt)
-    })
-  );
-  if (!response.ok) {
-    throw new Error(`Order attempt log request failed with HTTP ${response.status}`);
+export function calculateInitialExchangeStopPrice(
+  entryPrice,
+  candle,
+  isLong,
+  maxInitialStopLossPercent
+) {
+  const candleExtreme = isLong ? candle.low : candle.high;
+  let stopPrice = candleExtreme;
+  if (maxInitialStopLossPercent !== undefined) {
+    const maxLossStop = isLong
+      ? entryPrice * (1 - maxInitialStopLossPercent / 100)
+      : entryPrice * (1 + maxInitialStopLossPercent / 100);
+    const protectiveExtreme = isLong
+      ? candleExtreme < entryPrice
+      : candleExtreme > entryPrice;
+    stopPrice = protectiveExtreme
+      ? isLong
+        ? Math.max(candleExtreme, maxLossStop)
+        : Math.min(candleExtreme, maxLossStop)
+      : maxLossStop;
   }
+
+  const minimumDistanceStop = isLong
+    ? entryPrice * (1 - MIN_INITIAL_STOP_LOSS_PERCENT / 100)
+    : entryPrice * (1 + MIN_INITIAL_STOP_LOSS_PERCENT / 100);
+  return isLong
+    ? Math.min(stopPrice, minimumDistanceStop)
+    : Math.max(stopPrice, minimumDistanceStop);
+}
+
+export function calculateExchangeStopUpdatePrice(
+  desiredStopPrice,
+  activeStopPrice,
+  currentPrice,
+  isLong
+) {
+  if (
+    !Number.isFinite(desiredStopPrice) ||
+    !Number.isFinite(currentPrice) ||
+    currentPrice <= 0
+  ) {
+    return null;
+  }
+
+  const crossed = isLong
+    ? currentPrice <= desiredStopPrice
+    : currentPrice >= desiredStopPrice;
+  if (!crossed) {
+    return { stopPrice: desiredStopPrice, rebased: false };
+  }
+
+  const rebasedStopPrice = currentPrice * (
+    isLong
+      ? 1 - CROSSED_STOP_REBASE_BUFFER_PERCENT / 100
+      : 1 + CROSSED_STOP_REBASE_BUFFER_PERCENT / 100
+  );
+  const stillTighter = !Number.isFinite(activeStopPrice) || (
+    isLong
+      ? rebasedStopPrice > activeStopPrice + 1e-9
+      : rebasedStopPrice < activeStopPrice - 1e-9
+  );
+  if (!stillTighter) return null;
+
+  return { stopPrice: rebasedStopPrice, rebased: true };
+}
+
+export function applyCandleProfitLock(
+  stopPrice,
+  entryPrice,
+  favorableMovePercent,
+  isLong,
+  lockAtPercent,
+  lockToPercent
+) {
+  if (
+    !Number.isFinite(stopPrice) ||
+    !Number.isFinite(entryPrice) ||
+    !Number.isFinite(favorableMovePercent) ||
+    !Number.isFinite(lockAtPercent) ||
+    !Number.isFinite(lockToPercent) ||
+    favorableMovePercent + 1e-9 < lockAtPercent
+  ) {
+    return stopPrice;
+  }
+
+  const lockStopPrice = entryPrice * (
+    1 + (isLong ? 1 : -1) * lockToPercent / 100
+  );
+  return isLong
+    ? Math.max(stopPrice, lockStopPrice)
+    : Math.min(stopPrice, lockStopPrice);
+}
+
+function paperOrderToDeltaDemoOrder(order) {
+  const strategy = `${order.resolution}${order.pivot_lookback}`;
+  return {
+    product_id: DELTA_DEMO_PRODUCT_ID,
+    product_symbol: "BTCUSD",
+    ...(strategy === "1m14" || strategy === "15m14"
+      ? { client_order_id: `${strategy}_${Date.now()}` }
+      : {}),
+    size: order.contract_count,
+    side: order.order_side,
+    order_type: "limit_order",
+    stop_order_type: "stop_loss_order",
+    stop_price: String(order.price),
+    limit_price: String(order.price),
+    stop_trigger_method: "last_traded_price",
+    time_in_force: "gtc",
+    post_only: true,
+    reduce_only: false
+  };
 }
 
 function exchangeOrderResponse(value, status, attemptId, logStatus) {
@@ -338,141 +479,72 @@ export default {
         return jsonResponse({ error: validation.error }, 400);
       }
 
-      const attemptId = crypto.randomUUID();
-      const orderStore = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
-      try {
-        await storeExchangeOrderAttempt(orderStore, url.origin, "POST", {
-          id: attemptId,
-          order: validation.order
-        });
-      } catch (error) {
-        console.error("Could not create Delta demo order attempt record", error);
-        return jsonResponse(
-          { error: "Could not record the order attempt; no order was sent" },
-          503
-        );
-      }
-
-      let logStatus = "saved";
-      const finalizeAttempt = async result => {
-        try {
-          await storeExchangeOrderAttempt(orderStore, url.origin, "PATCH", {
-            id: attemptId,
-            ...result
-          });
-        } catch (error) {
-          logStatus = "incomplete";
-          console.error("Could not finalize Delta demo order attempt record", error);
-        }
-      };
-
-      const apiKey = env.DELTA_DEMO_API_KEY?.trim();
-      if (!apiKey) {
-        const error = "Delta demo API key is not configured on this Worker";
-        await finalizeAttempt({
-          status: "error",
-          http_status: null,
-          response_payload: null,
-          error_message: error
-        });
-        return exchangeOrderResponse(
-          { error, attemptId },
-          503,
-          attemptId,
-          logStatus
-        );
-      }
-
-      let upstream;
-      try {
-        upstream = await fetch(DELTA_DEMO_ORDER_API, {
+      const stub = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
+      return stub.fetch(
+        new Request(url.origin + "/exchange-order-placement", {
           method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": "application/json",
-            "x-api-key": apiKey
-          },
+          headers: { "content-type": "application/json" },
           body: JSON.stringify(validation.order)
-        });
-      } catch (error) {
-        console.error("Delta demo order placement request failed", error);
-        await finalizeAttempt({
-          status: "unknown",
-          http_status: null,
-          response_payload: null,
-          error_message: error instanceof Error ? error.message : "Gateway request failed"
-        });
-        return exchangeOrderResponse(
-          { error: "Gateway request failed; order outcome may be unknown", attemptId },
-          502,
-          attemptId,
-          logStatus
+        })
+      );
+    }
+
+    if (url.pathname === "/api/webhooks/delta/order-updates") {
+      if (request.method !== "POST") {
+        return jsonResponse(
+          { error: "Method not allowed" },
+          405,
+          { allow: "POST" }
         );
       }
 
-      let responseText;
-      try {
-        responseText = await upstream.text();
-      } catch (error) {
-        await finalizeAttempt({
-          status: "unknown",
-          http_status: upstream.status,
-          response_payload: null,
-          error_message: error instanceof Error
-            ? error.message
-            : "Could not read the gateway response"
-        });
-        return exchangeOrderResponse(
-          { error: "Could not read gateway response; order outcome may be unknown", attemptId },
-          502,
-          attemptId,
-          logStatus
-        );
+      const expectedToken = env.DELTA_WS_RELAY_TOKEN?.trim();
+      if (!expectedToken) {
+        return jsonResponse({ error: "Delta WebSocket relay token is not configured" }, 503);
+      }
+      const authorization = request.headers.get("authorization") ?? "";
+      const bearerToken = /^Bearer\s+(\S+)$/i.exec(authorization)?.[1] ?? "";
+      if (!constantTimeStringEquals(bearerToken, expectedToken)) {
+        return jsonResponse({ error: "Unauthorized" }, 401);
+      }
+      if (!request.headers.get("content-type")?.includes("application/json")) {
+        return jsonResponse({ error: "Expected application/json" }, 415);
       }
 
-      let responseBody;
-      let invalidJson = false;
+      const contentLength = Number(request.headers.get("content-length"));
+      if (Number.isFinite(contentLength) && contentLength > 65_536) {
+        return jsonResponse({ error: "Event payload is too large" }, 413);
+      }
+      const bodyText = await request.text();
+      if (new TextEncoder().encode(bodyText).byteLength > 65_536) {
+        return jsonResponse({ error: "Event payload is too large" }, 413);
+      }
+
+      let event;
       try {
-        responseBody = JSON.parse(responseText);
+        event = JSON.parse(bodyText);
       } catch {
-        invalidJson = true;
+        return jsonResponse({ error: "Expected a valid JSON event" }, 400);
       }
-      const success = upstream.ok && !invalidJson && responseBody?.success === true;
-      const errorMessage = success
-        ? null
-        : invalidJson
-          ? "Gateway returned a non-JSON response"
-          : `Gateway returned success=${String(responseBody?.success)} with HTTP ${upstream.status}`;
-      await finalizeAttempt({
-        status: success ? "success" : "error",
-        http_status: upstream.status,
-        response_payload: responseText,
-        error_message: errorMessage
-      });
+      if (!event || typeof event !== "object" || Array.isArray(event) || event.type !== "orders") {
+        return jsonResponse({ error: "Expected a Delta orders WebSocket event" }, 400);
+      }
 
-      if (invalidJson) {
-        return exchangeOrderResponse(
-          { error: "Delta demo order gateway returned an invalid response", attemptId },
-          502,
-          attemptId,
-          logStatus
-        );
-      }
-      if (!upstream.ok || !success) {
-        return exchangeOrderResponse(
-          responseBody,
-          upstream.ok ? 502 : upstream.status,
-          attemptId,
-          logStatus
-        );
-      }
-      return exchangeOrderResponse(responseBody, upstream.status, attemptId, logStatus);
+      const stub = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
+      return stub.fetch(
+        new Request(url.origin + "/delta-order-update-webhook", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: bodyText
+        })
+      );
     }
 
     if (url.pathname === "/login") {
       const expectedToken = env.ADMIN_TOKEN?.trim();
       if (expectedToken && await adminSessionMatches(request, expectedToken)) {
-        return Response.redirect(new URL("/database", url), 302);
+        const destination = url.searchParams.get("next") === "/paper" ? "/paper" : "/database";
+        return Response.redirect(new URL(destination, url), 302);
       }
       return new Response(LOGIN_HTML, {
         headers: {
@@ -499,6 +571,23 @@ export default {
           "x-frame-options": "DENY",
           "referrer-policy": "no-referrer",
           "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        }
+      });
+    }
+
+    if (url.pathname === "/order-updates") {
+      const expectedToken = env.ADMIN_TOKEN?.trim();
+      if (!expectedToken || !await adminSessionMatches(request, expectedToken)) {
+        return Response.redirect(new URL("/login", url), 302);
+      }
+      return new Response(ORDER_UPDATES_HTML, {
+        headers: {
+          "content-type": "text/html;charset=UTF-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "referrer-policy": "no-referrer",
+          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
         }
       });
     }
@@ -549,6 +638,21 @@ export default {
     if (url.pathname === "/events") {
       const stub = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
       return stub.fetch(new Request(url.origin + "/events", request));
+    }
+
+    if (url.pathname === "/api/order-updates/events") {
+      if (request.method !== "GET") {
+        return jsonResponse({ error: "Method not allowed" }, 405, { allow: "GET" });
+      }
+      const expectedToken = env.ADMIN_TOKEN?.trim();
+      if (!expectedToken) {
+        return jsonResponse({ error: "Admin password is not configured on this Worker" }, 503);
+      }
+      if (!await adminSessionMatches(request, expectedToken)) {
+        return jsonResponse({ error: "Admin session is missing or expired" }, 401);
+      }
+      const stub = env.BTC_LTP.get(env.BTC_LTP.idFromName("btc-usd"));
+      return stub.fetch(new Request(url.origin + "/order-updates/events", request));
     }
 
     const page = url.pathname === "/candles"
@@ -671,17 +775,28 @@ async function fetchDeltaCandles(resolution, start, end) {
 }
 
 export class BtcLtpDurableObject {
-  constructor(state) {
+  constructor(state, env) {
     this.state = state;
+    this.env = env;
     this.sql = state.storage.sql;
     this.engineEnabled = false;
     this.engineEnabledPromise = null;
     this.clients = new Set();
     this.paperClients = new Set();
+    this.orderUpdatesClients = new Set();
     this.paperRevision = 0;
     this.socket = null;
     this.keepAliveTimer = null;
     this.reconnectTimer = null;
+    this.privateSocket = null;
+    this.privateSocketStatus = "off";
+    this.privateWebSocketLastError = null;
+    this.temporaryPrivateCredentials = null;
+    this.privateReconnectTimer = null;
+    this.privateReconnectAttempts = 0;
+    this.privateHeartbeatTimer = null;
+    this.privateHeartbeatAt = 0;
+    this.privateCredentialsWarningLogged = false;
     this.startPromise = null;
     this.alarmScheduled = false;
     this.initializeDatabase();
@@ -699,6 +814,15 @@ export class BtcLtpDurableObject {
         "SELECT * FROM paper_orders WHERE order_type = 'entry' AND status = 'pending'"
       ).toArray().map(order => [order.id, order])
     );
+    this.exchangeProtectiveStopCache = new Map(
+      this.sql.exec(
+        "SELECT * FROM exchange_protective_stops WHERE status = 'active'"
+      ).toArray().map(position => [String(position.entry_order_id), position])
+    );
+    this.lastExchangeStopSnapshotAt = new Map(
+      [...this.exchangeProtectiveStopCache.keys()].map(orderId => [orderId, Date.now()])
+    );
+    this.exchangeStopUpdatesInFlight = new Set();
     this.openPositionCache = new Map(
       this.sql.exec("SELECT * FROM paper_positions WHERE status = 'open'")
         .toArray()
@@ -725,8 +849,24 @@ export class BtcLtpDurableObject {
   async fetch(request) {
     const url = new URL(request.url);
 
-    if (url.pathname === "/exchange-order-attempt") {
-      if (request.method !== "POST" && request.method !== "PATCH") {
+    if (url.pathname === "/delta-order-update-webhook") {
+      if (request.method !== "POST") {
+        return jsonResponse({ error: "Method not allowed" }, 405, { allow: "POST" });
+      }
+      let event;
+      try {
+        event = await request.json();
+      } catch {
+        return jsonResponse({ error: "Expected a JSON body" }, 400);
+      }
+      if (!event || typeof event !== "object" || Array.isArray(event) || event.type !== "orders") {
+        return jsonResponse({ error: "Expected a Delta orders WebSocket event" }, 400);
+      }
+      return this.handleDeltaOrderWebhook(event);
+    }
+
+    if (url.pathname === "/exchange-order-placement") {
+      if (request.method !== "POST") {
         return jsonResponse({ error: "Method not allowed" }, 405);
       }
       let body;
@@ -735,51 +875,11 @@ export class BtcLtpDurableObject {
       } catch {
         return jsonResponse({ error: "Expected a JSON body" }, 400);
       }
-      if (typeof body?.id !== "string" || !body.id || body.id.length > 64) {
-        return jsonResponse({ error: "Invalid attempt id" }, 400);
+      const validation = validateDeltaDemoOrder(body);
+      if (!validation.order) {
+        return jsonResponse({ error: validation.error }, 400);
       }
-      if (request.method === "POST") {
-        if (!body.order || typeof body.order !== "object" || Array.isArray(body.order)) {
-          return jsonResponse({ error: "Invalid order payload" }, 400);
-        }
-        const now = Date.now();
-        this.sql.exec(
-          `INSERT INTO exchange_order_attempts (
-            id, request_payload, status, created_at, updated_at
-          ) VALUES (?, ?, 'submitting', ?, ?)`,
-          body.id,
-          JSON.stringify(body.order),
-          now,
-          now
-        );
-        return jsonResponse({ id: body.id, status: "submitting" }, 201);
-      }
-
-      const validStatuses = new Set(["success", "error", "unknown"]);
-      if (
-        !validStatuses.has(body.status) ||
-        (body.http_status !== null &&
-          (!Number.isSafeInteger(body.http_status) ||
-            body.http_status < 100 || body.http_status > 599)) ||
-        (body.response_payload !== null && typeof body.response_payload !== "string") ||
-        (body.error_message !== null && typeof body.error_message !== "string")
-      ) {
-        return jsonResponse({ error: "Invalid attempt result" }, 400);
-      }
-      const updated = this.sql.exec(
-        `UPDATE exchange_order_attempts
-         SET status = ?, http_status = ?, response_payload = ?,
-             error_message = ?, updated_at = ?
-         WHERE id = ? AND status = 'submitting'`,
-        body.status,
-        body.http_status,
-        body.response_payload,
-        body.error_message,
-        Date.now(),
-        body.id
-      ).rowsWritten;
-      if (!updated) return jsonResponse({ error: "Order attempt not found or already finalized" }, 404);
-      return jsonResponse({ id: body.id, status: body.status });
+      return this.submitDemoOrder(validation.order);
     }
 
     if (url.pathname === "/runtime-status") {
@@ -792,6 +892,7 @@ export class BtcLtpDurableObject {
         feed: enabled
           ? this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting"
           : "off",
+        orderUpdates: this.getPrivateWebSocketStatus(),
         ltp: this.latest?.ltp ?? null
       });
     }
@@ -819,8 +920,45 @@ export class BtcLtpDurableObject {
         enabled: this.engineEnabled,
         feed: this.engineEnabled
           ? this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting"
-          : "off"
+          : "off",
+        orderUpdates: this.getPrivateWebSocketStatus()
       });
+    }
+
+    if (url.pathname === "/order-updates/connection") {
+      if (request.method === "GET") {
+        await this.getEngineEnabled();
+        if (this.engineEnabled || this.privateWebSocketCredentials()) {
+          this.connectPrivateWebSocket();
+        }
+        return jsonResponse(this.privateWebSocketConfiguration());
+      }
+      if (request.method === "POST") {
+        await this.getEngineEnabled();
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResponse({ error: "Expected a JSON body" }, 400);
+        }
+        const apiKey = typeof body?.apiKey === "string" ? body.apiKey.trim() : "";
+        const apiSecret = typeof body?.apiSecret === "string" ? body.apiSecret.trim() : "";
+        if (!apiKey || !apiSecret || apiKey.length > 512 || apiSecret.length > 512) {
+          return jsonResponse({ error: "A valid API key and secret are required" }, 400);
+        }
+        this.setTemporaryPrivateCredentials({ apiKey, apiSecret });
+        return jsonResponse(this.privateWebSocketConfiguration());
+      }
+      if (request.method === "DELETE") {
+        await this.getEngineEnabled();
+        this.setTemporaryPrivateCredentials(null);
+        return jsonResponse(this.privateWebSocketConfiguration());
+      }
+      return jsonResponse(
+        { error: "Method not allowed" },
+        405,
+        { allow: "GET, POST, DELETE" }
+      );
     }
 
     if (url.pathname === "/admin/tables") {
@@ -976,7 +1114,8 @@ export class BtcLtpDurableObject {
         enabled,
         status: !enabled
           ? "off"
-          : this.socket?.readyState === WebSocket.OPEN ? "live" : "connecting"
+          : this.socket?.readyState === WebSocket.OPEN ? "live" : "connecting",
+        orderUpdates: this.getPrivateWebSocketStatus()
       });
     }
 
@@ -997,7 +1136,678 @@ export class BtcLtpDurableObject {
       );
     }
 
+    if (url.pathname === "/order-updates/events") {
+      if (request.method !== "GET") {
+        return jsonResponse({ error: "Method not allowed" }, 405, { allow: "GET" });
+      }
+      return this.createPrivateWebSocketSseResponse(request);
+    }
+
     return new Response("Not found", { status: 404 });
+  }
+
+  async handleDeltaOrderWebhook(event) {
+    const now = Date.now();
+    const eventOrderId = Number(event.id);
+    const filledSize = Number(event.filled_size);
+    if (
+      event.state === "closed" &&
+      event.reduce_only === true &&
+      Number.isSafeInteger(eventOrderId) &&
+      Number.isSafeInteger(filledSize) &&
+      filledSize > 0
+    ) {
+      const stop = this.sql.exec(
+        "SELECT entry_order_id FROM exchange_protective_stops WHERE stop_order_id = ?",
+        eventOrderId
+      ).toArray()[0];
+      if (stop) {
+        this.sql.exec(
+          "UPDATE exchange_protective_stops SET status = 'closed', updated_at = ? WHERE entry_order_id = ?",
+          now,
+          stop.entry_order_id
+        );
+        this.exchangeProtectiveStopCache.delete(String(stop.entry_order_id));
+        return jsonResponse({ accepted: true, stopClosed: true }, 202);
+      }
+      return jsonResponse({ accepted: true, ignored: "unmatched_reduce_only_fill" }, 202);
+    }
+
+    if (
+      event.state !== "closed" ||
+      event.reduce_only !== false ||
+      !Number.isSafeInteger(eventOrderId) ||
+      !Number.isSafeInteger(filledSize) ||
+      filledSize < 1 ||
+      filledSize > DELTA_DEMO_MAX_ORDER_SIZE ||
+      event.product_id !== DELTA_DEMO_PRODUCT_ID ||
+      event.product_symbol !== "BTCUSD" ||
+      typeof event.client_order_id !== "string"
+    ) {
+      return jsonResponse({ accepted: true, ignored: "not_a_filled_entry" }, 202);
+    }
+    const strategyMatch = /^(1m14|15m14)_\d+$/.exec(event.client_order_id);
+    if (!strategyMatch) {
+      return jsonResponse({ accepted: true, ignored: "unrecognized_client_order_id" }, 202);
+    }
+    const strategy = strategyMatch[1] === "1m14" ? PAPER_STRATEGIES[1] : PAPER_STRATEGIES[0];
+    if (event.side !== "buy" && event.side !== "sell") {
+      return jsonResponse({ error: "Filled order is missing a valid side" }, 400);
+    }
+    const entryPrice = Number(event.average_fill_price);
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+      return jsonResponse({ error: "Filled order is missing a valid average_fill_price" }, 400);
+    }
+    if (!await this.getEngineEnabled()) {
+      return jsonResponse({ accepted: true, skipped: "paper_engine_off" }, 202);
+    }
+
+    const existing = this.sql.exec(
+      "SELECT status FROM exchange_protective_stops WHERE entry_order_id = ?",
+      eventOrderId
+    ).toArray()[0];
+    if (existing) {
+      return jsonResponse({
+        accepted: true,
+        duplicate: true,
+        stopStatus: existing.status
+      }, 202);
+    }
+
+    const candle = await this.exchangeEntryCandle(event, strategy);
+    if (!candle) {
+      return jsonResponse({ error: "Could not load the entry candle for the filled order" }, 502);
+    }
+
+    const isLong = event.side === "buy";
+    const stopPrice = calculateInitialExchangeStopPrice(
+      entryPrice,
+      candle,
+      isLong,
+      strategy.maxInitialStopLossPercent
+    );
+    if (
+      !Number.isFinite(stopPrice) ||
+      (isLong ? stopPrice >= entryPrice : stopPrice <= entryPrice)
+    ) {
+      return jsonResponse({ error: "Entry candle did not produce a protective stop price" }, 422);
+    }
+
+    const apiKey = this.env?.DELTA_DEMO_API_KEY?.trim();
+    if (!apiKey) {
+      return jsonResponse({ error: "Delta demo API key is not configured on this Worker" }, 503);
+    }
+    let upstream;
+    try {
+      upstream = await fetch(
+        `${DELTA_DEMO_ORDER_API}/${encodeURIComponent(String(eventOrderId))}/stop-loss`,
+        {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": "application/json",
+            "x-api-key": apiKey
+          },
+          body: JSON.stringify({
+            size: filledSize,
+            stop_limit_price: String(stopPrice)
+          })
+        }
+      );
+    } catch (error) {
+      console.error("Delta demo stop-loss request failed", eventOrderId, error);
+      return jsonResponse({ error: "Stop-loss gateway request failed" }, 502);
+    }
+
+    let responseText;
+    try {
+      responseText = await upstream.text();
+    } catch (error) {
+      console.error("Could not read Delta demo stop-loss response", eventOrderId, error);
+      return jsonResponse({ error: "Could not read the stop-loss gateway response" }, 502);
+    }
+    let responseBody;
+    try {
+      responseBody = JSON.parse(responseText);
+    } catch {
+      return jsonResponse({ error: "Stop-loss gateway returned invalid JSON" }, 502);
+    }
+    const stopOrderId = Number(responseBody?.result?.id);
+    const sourceOrderId = Number(responseBody?.source_order_id);
+    if (
+      !upstream.ok ||
+      responseBody?.success !== true ||
+      !Number.isSafeInteger(stopOrderId) ||
+      stopOrderId < 1 ||
+      sourceOrderId !== eventOrderId
+    ) {
+      const error = typeof responseBody?.error === "string"
+        ? responseBody.error
+        : `Stop-loss gateway returned HTTP ${upstream.status} or an unexpected response`;
+      console.error("Delta demo stop-loss was not confirmed", eventOrderId, upstream.status, error);
+      return jsonResponse({ error }, 502);
+    }
+
+    try {
+      this.sql.exec(
+        `INSERT INTO exchange_protective_stops (
+          entry_order_id, stop_order_id, client_order_id, resolution, pivot_lookback,
+          trade_side, size, entry_price, stop_price, desired_stop_price, best_price,
+          stop_mode, trail_type, trail_started_candle, last_trail_candle_start,
+          next_update_at, last_stop_error, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'initial', ?, NULL, NULL, 0, NULL, 'active', ?, ?)`,
+        eventOrderId,
+        stopOrderId,
+        event.client_order_id,
+        strategy.resolution,
+        strategy.pivotLookback,
+        isLong ? "long" : "short",
+        filledSize,
+        entryPrice,
+        stopPrice,
+        stopPrice,
+        entryPrice,
+        strategy.candleTrailingStartAtPercent === undefined ? "percent" : "candle",
+        now,
+        now
+      );
+    } catch (error) {
+      console.error("Could not record the confirmed Delta demo stop-loss", eventOrderId, error);
+      return jsonResponse({ error: "Stop-loss was placed but could not be recorded" }, 500);
+    }
+    this.exchangeProtectiveStopCache.set(String(eventOrderId), {
+      entry_order_id: eventOrderId,
+      stop_order_id: stopOrderId,
+      client_order_id: event.client_order_id,
+      resolution: strategy.resolution,
+      pivot_lookback: strategy.pivotLookback,
+      trade_side: isLong ? "long" : "short",
+      size: filledSize,
+      entry_price: entryPrice,
+      stop_price: stopPrice,
+      desired_stop_price: stopPrice,
+      best_price: entryPrice,
+      stop_mode: "initial",
+      trail_type: strategy.candleTrailingStartAtPercent === undefined ? "percent" : "candle",
+      trail_started_candle: null,
+      last_trail_candle_start: null,
+      next_update_at: 0,
+      last_stop_error: null,
+      status: "active",
+      created_at: now,
+      updated_at: now
+    });
+    this.lastExchangeStopSnapshotAt.set(String(eventOrderId), now);
+
+    return jsonResponse({
+      accepted: true,
+      stopLoss: {
+        status: "active",
+        entryOrderId: eventOrderId,
+        stopOrderId,
+        size: filledSize,
+        stopLimitPrice: String(stopPrice)
+      }
+    }, 202);
+  }
+
+  async exchangeEntryCandle(event, strategy) {
+    const rawTimestamp = Number(event.timestamp);
+    const timestampSeconds = Number.isFinite(rawTimestamp) && rawTimestamp > 0
+      ? Math.floor(rawTimestamp > 1e14
+        ? rawTimestamp / 1e6
+        : rawTimestamp > 1e11
+          ? rawTimestamp / 1e3
+          : rawTimestamp)
+      : Math.floor(Date.parse(event.updated_at ?? event.created_at) / 1000);
+    if (!Number.isFinite(timestampSeconds) || timestampSeconds <= 0) return null;
+
+    const candleSeconds = Number.parseInt(strategy.resolution, 10) * 60;
+    const candleStart = Math.floor(timestampSeconds / candleSeconds) * candleSeconds;
+    const runtime = this.strategyRuntimeCache.get(paperStrategyKey(strategy));
+    if (
+      runtime?.candle_start === candleStart &&
+      Date.now() - this.lastLtpUpdatedAt <= 30_000 &&
+      Number.isFinite(runtime.candle_high) &&
+      Number.isFinite(runtime.candle_low)
+    ) {
+      return { high: runtime.candle_high, low: runtime.candle_low };
+    }
+
+    let candles;
+    try {
+      candles = await fetchDeltaCandles(
+        strategy.resolution,
+        candleStart,
+        candleStart + candleSeconds
+      );
+    } catch (error) {
+      console.error("Could not fetch the filled order's entry candle", error);
+      return null;
+    }
+    const candle = candles?.find(item => Number(item.time) === candleStart);
+    if (!candle) return null;
+    const high = Number(candle.high);
+    const low = Number(candle.low);
+    return Number.isFinite(high) && Number.isFinite(low) ? { high, low } : null;
+  }
+
+  async submitPendingExchangeOrders(blockedGroups = new Set()) {
+    const orders = this.sql.exec(
+      `SELECT paper_orders.*
+       FROM paper_orders
+       LEFT JOIN exchange_order_attempts
+         ON exchange_order_attempts.source_order_id = paper_orders.id
+       WHERE paper_orders.order_type = 'entry'
+         AND paper_orders.status = 'pending'
+         AND exchange_order_attempts.id IS NULL
+       ORDER BY paper_orders.created_at ASC
+       LIMIT 100`
+    ).toArray();
+
+    for (const order of orders) {
+      if (!this.engineEnabled) return;
+      const group = `${order.resolution}:${order.pivot_lookback}:${order.trade_side}`;
+      if (blockedGroups.has(group)) {
+        console.error(
+          "Holding new Delta demo order because a stale order cancellation is unresolved",
+          order.id
+        );
+        continue;
+      }
+      const response = await this.submitDemoOrder(
+        paperOrderToDeltaDemoOrder(order),
+        { sourceOrderId: order.id, levelKey: order.level_key }
+      );
+      if (!response.ok) {
+        console.error(
+          "Automatic Delta demo order placement failed",
+          order.id,
+          response.status
+        );
+      }
+    }
+  }
+
+  async submitDemoOrder(order, { sourceOrderId = null, levelKey = null } = {}) {
+    const attemptId = crypto.randomUUID();
+    if (sourceOrderId !== null) {
+      const existing = this.sql.exec(
+        "SELECT id, status FROM exchange_order_attempts WHERE source_order_id = ?",
+        sourceOrderId
+      ).toArray()[0];
+      if (existing) {
+        return exchangeOrderResponse(
+          {
+            error: "An exchange order attempt already exists for this paper order",
+            id: existing.id,
+            status: existing.status
+          },
+          409,
+          existing.id,
+          "existing"
+        );
+      }
+    }
+
+    const now = Date.now();
+    try {
+      this.sql.exec(
+        `INSERT INTO exchange_order_attempts (
+          id, source_order_id, level_key, request_payload, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'submitting', ?, ?)`,
+        attemptId,
+        sourceOrderId,
+        levelKey,
+        JSON.stringify(order),
+        now,
+        now
+      );
+    } catch (error) {
+      console.error("Could not record Delta demo order attempt; order was not sent", error);
+      return jsonResponse(
+        { error: "Could not record the order attempt; no order was sent" },
+        503
+      );
+    }
+
+    let logStatus = "saved";
+    const finalizeAttempt = (
+      status,
+      httpStatus,
+      responsePayload,
+      errorMessage,
+      exchangeOrderId = null
+    ) => {
+      try {
+        const updated = this.sql.exec(
+          `UPDATE exchange_order_attempts
+           SET status = ?, http_status = ?, response_payload = ?,
+               error_message = ?, exchange_order_id = ?, updated_at = ?
+           WHERE id = ? AND status = 'submitting'`,
+          status,
+          httpStatus,
+          responsePayload,
+          errorMessage,
+          exchangeOrderId,
+          Date.now(),
+          attemptId
+        ).rowsWritten;
+        if (!updated) {
+          logStatus = "incomplete";
+          console.error("Delta demo order attempt record could not be finalized", attemptId);
+        }
+      } catch (error) {
+        logStatus = "incomplete";
+        console.error("Could not finalize Delta demo order attempt record", error);
+      }
+    };
+
+    const apiKey = this.env?.DELTA_DEMO_API_KEY?.trim();
+    if (!apiKey) {
+      const error = "Delta demo API key is not configured on this Worker";
+      finalizeAttempt("error", null, null, error);
+      return exchangeOrderResponse({ error, attemptId }, 503, attemptId, logStatus);
+    }
+
+    let upstream;
+    try {
+      upstream = await fetch(DELTA_DEMO_ORDER_API, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "x-api-key": apiKey
+        },
+        body: JSON.stringify(order)
+      });
+    } catch (error) {
+      console.error("Delta demo order placement request failed", error);
+      finalizeAttempt(
+        "unknown",
+        null,
+        null,
+        error instanceof Error ? error.message : "Gateway request failed"
+      );
+      return exchangeOrderResponse(
+        { error: "Gateway request failed; order outcome may be unknown", attemptId },
+        502,
+        attemptId,
+        logStatus
+      );
+    }
+
+    let responseText;
+    try {
+      responseText = await upstream.text();
+    } catch (error) {
+      finalizeAttempt(
+        "unknown",
+        upstream.status,
+        null,
+        error instanceof Error ? error.message : "Could not read the gateway response"
+      );
+      return exchangeOrderResponse(
+        { error: "Could not read gateway response; order outcome may be unknown", attemptId },
+        502,
+        attemptId,
+        logStatus
+      );
+    }
+
+    let responseBody;
+    let invalidJson = false;
+    try {
+      responseBody = JSON.parse(responseText);
+    } catch {
+      invalidJson = true;
+    }
+    const success = upstream.ok && !invalidJson && responseBody?.success === true;
+    const errorMessage = success
+      ? null
+      : invalidJson
+        ? "Gateway returned a non-JSON response"
+        : !upstream.ok
+          ? `Gateway returned HTTP ${upstream.status}`
+          : typeof responseBody?.error === "string"
+            ? responseBody.error
+            : "Gateway did not accept the order";
+    const exchangeOrderId = Number.isSafeInteger(responseBody?.result?.id) &&
+      responseBody.result.id > 0
+      ? responseBody.result.id
+      : null;
+    finalizeAttempt(
+      success ? "success" : "error",
+      upstream.status,
+      responseText,
+      errorMessage,
+      exchangeOrderId
+    );
+    if (invalidJson) {
+      return exchangeOrderResponse(
+        { error: "Delta demo order gateway returned an invalid response", attemptId },
+        502,
+        attemptId,
+        logStatus
+      );
+    }
+    if (!upstream.ok || !success) {
+      return exchangeOrderResponse(
+        responseBody,
+        upstream.ok ? 502 : upstream.status,
+        attemptId,
+        logStatus
+      );
+    }
+    return exchangeOrderResponse(responseBody, upstream.status, attemptId, logStatus);
+  }
+
+  async cancelStaleExchangeOrders() {
+    const orders = this.sql.exec(
+      `SELECT paper_orders.trade_side, paper_orders.resolution,
+              paper_orders.pivot_lookback, exchange_order_attempts.id AS attempt_id,
+              exchange_order_attempts.response_payload,
+              exchange_order_attempts.exchange_order_id,
+              exchange_order_attempts.cancel_status
+       FROM paper_orders
+       JOIN exchange_order_attempts
+         ON exchange_order_attempts.source_order_id = paper_orders.id
+       WHERE paper_orders.order_type = 'entry'
+         AND paper_orders.status = 'cancelled'
+         AND (
+           exchange_order_attempts.status IN ('success', 'unknown', 'submitting')
+           OR (exchange_order_attempts.status = 'error'
+             AND exchange_order_attempts.http_status >= 500)
+           OR exchange_order_attempts.exchange_order_id IS NOT NULL
+         )
+       ORDER BY paper_orders.updated_at ASC`
+    ).toArray();
+    const blockedGroups = new Set();
+
+    for (const order of orders) {
+      const group = `${order.resolution}:${order.pivot_lookback}:${order.trade_side}`;
+      if (order.cancel_status === "success" || order.cancel_status === "not_open") continue;
+      if (order.cancel_status !== null) {
+        blockedGroups.add(group);
+        continue;
+      }
+
+      let exchangeOrderId = order.exchange_order_id;
+      if (!Number.isSafeInteger(exchangeOrderId) && order.response_payload) {
+        try {
+          const response = JSON.parse(order.response_payload);
+          const responseId = response?.result?.id;
+          if (Number.isSafeInteger(responseId) && responseId > 0) {
+            exchangeOrderId = responseId;
+          }
+        } catch {
+          exchangeOrderId = null;
+        }
+      }
+
+      if (!Number.isSafeInteger(exchangeOrderId) || exchangeOrderId <= 0) {
+        blockedGroups.add(group);
+        const detail = "Exchange order ID is unavailable; cancellation could not be confirmed";
+        this.sql.exec(
+          `UPDATE exchange_order_attempts
+           SET cancel_status = 'unknown', cancel_error_message = ?, updated_at = ?
+           WHERE id = ? AND cancel_status IS NULL`,
+          detail,
+          Date.now(),
+          order.attempt_id
+        );
+        console.error("Stale Delta demo order cannot be cancelled", order.attempt_id, detail);
+        continue;
+      }
+
+      if (!await this.cancelDemoOrder(order.attempt_id, exchangeOrderId)) {
+        blockedGroups.add(group);
+      }
+    }
+
+    return blockedGroups;
+  }
+
+  async cancelDemoOrder(attemptId, exchangeOrderId) {
+    const claimed = this.sql.exec(
+      `UPDATE exchange_order_attempts
+       SET exchange_order_id = ?, cancel_status = 'submitting',
+           cancel_error_message = NULL, updated_at = ?
+       WHERE id = ? AND cancel_status IS NULL`,
+      exchangeOrderId,
+      Date.now(),
+      attemptId
+    ).rowsWritten;
+    if (!claimed) return false;
+
+    const finalizeCancellation = (
+      status,
+      httpStatus,
+      responsePayload,
+      errorMessage
+    ) => {
+      try {
+        const updated = this.sql.exec(
+          `UPDATE exchange_order_attempts
+           SET cancel_status = ?, cancel_http_status = ?,
+               cancel_response_payload = ?, cancel_error_message = ?,
+               cancelled_at = ?, updated_at = ?
+           WHERE id = ? AND cancel_status = 'submitting'`,
+          status,
+          httpStatus,
+          responsePayload,
+          errorMessage,
+          status === "success" ? Date.now() : null,
+          Date.now(),
+          attemptId
+        ).rowsWritten;
+        if (!updated) {
+          console.error("Delta demo cancellation record could not be finalized", attemptId);
+          return false;
+        }
+        return status === "success" || status === "not_open";
+      } catch (error) {
+        console.error("Could not finalize Delta demo cancellation record", error);
+        return false;
+      }
+    };
+
+    const apiKey = this.env?.DELTA_DEMO_API_KEY?.trim();
+    if (!apiKey) {
+      const error = "Delta demo API key is not configured on this Worker";
+      finalizeCancellation("error", null, null, error);
+      return false;
+    }
+
+    let upstream;
+    try {
+      upstream = await fetch(DELTA_DEMO_ORDER_API, {
+        method: "DELETE",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "x-api-key": apiKey
+        },
+        body: JSON.stringify({
+          id: exchangeOrderId,
+          product_id: DELTA_DEMO_PRODUCT_ID
+        })
+      });
+    } catch (error) {
+      console.error("Delta demo order cancellation request failed", error);
+      finalizeCancellation(
+        "unknown",
+        null,
+        null,
+        error instanceof Error ? error.message : "Gateway request failed"
+      );
+      return false;
+    }
+
+    let responseText;
+    try {
+      responseText = await upstream.text();
+    } catch (error) {
+      finalizeCancellation(
+        "unknown",
+        upstream.status,
+        null,
+        error instanceof Error ? error.message : "Could not read the gateway response"
+      );
+      return false;
+    }
+
+    let responseBody;
+    try {
+      responseBody = JSON.parse(responseText);
+    } catch {
+      finalizeCancellation(
+        "unknown",
+        upstream.status,
+        responseText,
+        "Gateway returned a non-JSON response; cancellation outcome is unknown"
+      );
+      return false;
+    }
+
+    const alreadyNotOpen = upstream.status === 400 &&
+      typeof responseBody?.error === "string" &&
+      responseBody.error.includes("(open_order_not_found)");
+    if (alreadyNotOpen) {
+      return finalizeCancellation(
+        "not_open",
+        upstream.status,
+        responseText,
+        "Exchange reports the order is not open; proceeding with replacement"
+      );
+    }
+
+    const result = responseBody?.result;
+    const orderSize = Number(result?.size);
+    const unfilledSize = Number(result?.unfilled_size);
+    const fullyUnfilled = Number.isSafeInteger(orderSize) &&
+      Number.isSafeInteger(unfilledSize) &&
+      orderSize > 0 &&
+      unfilledSize === orderSize;
+    const cancelled = upstream.ok &&
+      responseBody?.success === true &&
+      result?.state === "cancelled" &&
+      fullyUnfilled;
+    const errorMessage = cancelled
+      ? null
+      : result?.state === "cancelled" && !fullyUnfilled
+        ? "Order cancellation reported a fill or omitted unfilled-size details; replacement is held"
+        : typeof responseBody?.error === "string"
+          ? responseBody.error
+          : result?.state
+            ? `Cancellation not confirmed; exchange order state is ${result.state}`
+            : `Gateway returned HTTP ${upstream.status} without confirming cancellation`;
+    return finalizeCancellation(
+      cancelled ? "success" : "error",
+      upstream.status,
+      responseText,
+      errorMessage
+    );
   }
 
   initializeDatabase() {
@@ -1190,14 +2000,122 @@ export class BtcLtpDurableObject {
       )`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS exchange_order_attempts (
         id TEXT PRIMARY KEY,
+        source_order_id TEXT,
+        level_key TEXT,
+        exchange_order_id INTEGER,
         request_payload TEXT NOT NULL,
         status TEXT NOT NULL,
         http_status INTEGER,
         response_payload TEXT,
         error_message TEXT,
+        cancel_status TEXT,
+        cancel_http_status INTEGER,
+        cancel_response_payload TEXT,
+        cancel_error_message TEXT,
+        cancelled_at INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS exchange_protective_stops (
+        entry_order_id INTEGER PRIMARY KEY,
+        stop_order_id INTEGER NOT NULL UNIQUE,
+        client_order_id TEXT NOT NULL UNIQUE,
+        resolution TEXT NOT NULL,
+        pivot_lookback INTEGER NOT NULL,
+        trade_side TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        entry_price REAL NOT NULL,
+        stop_price REAL NOT NULL,
+        desired_stop_price REAL,
+        best_price REAL,
+        stop_mode TEXT NOT NULL DEFAULT 'initial',
+        trail_type TEXT NOT NULL DEFAULT 'percent',
+        trail_started_candle INTEGER,
+        last_trail_candle_start INTEGER,
+        next_update_at INTEGER NOT NULL DEFAULT 0,
+        last_stop_error TEXT,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`);
+    const protectiveStopColumns =
+      this.sql.exec("PRAGMA table_info(exchange_protective_stops)").toArray();
+    if (!protectiveStopColumns.some(column => column.name === "desired_stop_price")) {
+      this.sql.exec("ALTER TABLE exchange_protective_stops ADD COLUMN desired_stop_price REAL");
+    }
+    if (!protectiveStopColumns.some(column => column.name === "best_price")) {
+      this.sql.exec("ALTER TABLE exchange_protective_stops ADD COLUMN best_price REAL");
+    }
+    if (!protectiveStopColumns.some(column => column.name === "stop_mode")) {
+      this.sql.exec(
+        "ALTER TABLE exchange_protective_stops ADD COLUMN stop_mode TEXT NOT NULL DEFAULT 'initial'"
+      );
+    }
+    if (!protectiveStopColumns.some(column => column.name === "trail_type")) {
+      this.sql.exec(
+        "ALTER TABLE exchange_protective_stops ADD COLUMN trail_type TEXT NOT NULL DEFAULT 'percent'"
+      );
+    }
+    if (!protectiveStopColumns.some(column => column.name === "trail_started_candle")) {
+      this.sql.exec("ALTER TABLE exchange_protective_stops ADD COLUMN trail_started_candle INTEGER");
+    }
+    if (!protectiveStopColumns.some(column => column.name === "last_trail_candle_start")) {
+      this.sql.exec(
+        "ALTER TABLE exchange_protective_stops ADD COLUMN last_trail_candle_start INTEGER"
+      );
+    }
+    if (!protectiveStopColumns.some(column => column.name === "next_update_at")) {
+      this.sql.exec(
+        "ALTER TABLE exchange_protective_stops ADD COLUMN next_update_at INTEGER NOT NULL DEFAULT 0"
+      );
+    }
+    if (!protectiveStopColumns.some(column => column.name === "last_stop_error")) {
+      this.sql.exec("ALTER TABLE exchange_protective_stops ADD COLUMN last_stop_error TEXT");
+    }
+    this.sql.exec(
+      `UPDATE exchange_protective_stops
+       SET desired_stop_price = stop_price WHERE desired_stop_price IS NULL`
+    );
+    this.sql.exec(
+      `UPDATE exchange_protective_stops
+       SET best_price = entry_price WHERE best_price IS NULL`
+    );
+    this.sql.exec("DROP TABLE IF EXISTS exchange_websocket_events");
+    const exchangeAttemptColumns =
+      this.sql.exec("PRAGMA table_info(exchange_order_attempts)").toArray();
+    if (!exchangeAttemptColumns.some(column => column.name === "source_order_id")) {
+      this.sql.exec("ALTER TABLE exchange_order_attempts ADD COLUMN source_order_id TEXT");
+    }
+    if (!exchangeAttemptColumns.some(column => column.name === "level_key")) {
+      this.sql.exec("ALTER TABLE exchange_order_attempts ADD COLUMN level_key TEXT");
+    }
+    if (!exchangeAttemptColumns.some(column => column.name === "exchange_order_id")) {
+      this.sql.exec("ALTER TABLE exchange_order_attempts ADD COLUMN exchange_order_id INTEGER");
+    }
+    if (!exchangeAttemptColumns.some(column => column.name === "cancel_status")) {
+      this.sql.exec("ALTER TABLE exchange_order_attempts ADD COLUMN cancel_status TEXT");
+    }
+    if (!exchangeAttemptColumns.some(column => column.name === "cancel_http_status")) {
+      this.sql.exec("ALTER TABLE exchange_order_attempts ADD COLUMN cancel_http_status INTEGER");
+    }
+    if (!exchangeAttemptColumns.some(column => column.name === "cancel_response_payload")) {
+      this.sql.exec(
+        "ALTER TABLE exchange_order_attempts ADD COLUMN cancel_response_payload TEXT"
+      );
+    }
+    if (!exchangeAttemptColumns.some(column => column.name === "cancel_error_message")) {
+      this.sql.exec(
+        "ALTER TABLE exchange_order_attempts ADD COLUMN cancel_error_message TEXT"
+      );
+    }
+    if (!exchangeAttemptColumns.some(column => column.name === "cancelled_at")) {
+      this.sql.exec("ALTER TABLE exchange_order_attempts ADD COLUMN cancelled_at INTEGER");
+    }
+    this.sql.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS exchange_order_attempts_source_order_idx
+       ON exchange_order_attempts (source_order_id)
+       WHERE source_order_id IS NOT NULL`
+    );
     const tradeColumns = this.sql.exec("PRAGMA table_info(paper_trades)").toArray();
     if (!tradeColumns.some(column => column.name === "exit_reason")) {
       this.sql.exec(
@@ -1274,6 +2192,71 @@ export class BtcLtpDurableObject {
     return this.engineEnabledPromise;
   }
 
+  privateWebSocketCredentials() {
+    if (this.temporaryPrivateCredentials) {
+      return { ...this.temporaryPrivateCredentials, source: "temporary" };
+    }
+    const apiKey = this.env?.DELTA_DEMO_WS_API_KEY?.trim();
+    const apiSecret = this.env?.DELTA_DEMO_WS_API_SECRET?.trim();
+    return apiKey && apiSecret
+      ? { apiKey, apiSecret, source: "worker_secrets" }
+      : null;
+  }
+
+  privateWebSocketConfiguration() {
+    return {
+      status: this.getPrivateWebSocketStatus(),
+      credentialSource: this.privateWebSocketCredentials()?.source ?? "none",
+      paperEngineEnabled: this.engineEnabled,
+      lastError: this.privateWebSocketLastError
+    };
+  }
+
+  setTemporaryPrivateCredentials(credentials) {
+    this.temporaryPrivateCredentials = credentials;
+    this.privateCredentialsWarningLogged = false;
+    this.privateReconnectAttempts = 0;
+    if (this.privateReconnectTimer) clearTimeout(this.privateReconnectTimer);
+    if (this.privateHeartbeatTimer) clearTimeout(this.privateHeartbeatTimer);
+    this.privateReconnectTimer = null;
+    this.privateHeartbeatTimer = null;
+    this.privateHeartbeatAt = 0;
+
+    const previousSocket = this.privateSocket;
+    this.privateSocket = null;
+    if (
+      previousSocket &&
+      (previousSocket.readyState === WebSocket.OPEN ||
+        previousSocket.readyState === WebSocket.CONNECTING)
+    ) {
+      try {
+        previousSocket.close(1000, "WebSocket credentials changed");
+      } catch (error) {
+        console.error("Could not close Delta private WebSocket after credential change", error);
+      }
+    }
+
+    this.setPrivateWebSocketStatus("off");
+    this.privateWebSocketLastError = null;
+    if (this.engineEnabled || this.privateWebSocketCredentials()) {
+      this.connectPrivateWebSocket();
+    }
+  }
+
+  getPrivateWebSocketStatus() {
+    if (!this.privateWebSocketCredentials()) {
+      return this.engineEnabled ? "not_configured" : "off";
+    }
+    return this.privateSocketStatus === "off" ? "connecting" : this.privateSocketStatus;
+  }
+
+  setPrivateWebSocketStatus(status) {
+    if (this.privateSocketStatus === status) return;
+    this.privateSocketStatus = status;
+    this.broadcastPaperState();
+    this.broadcastPrivateWebSocketEvent("connection_status", { status });
+  }
+
   async setEngineEnabled(enabled) {
     const current = await this.getEngineEnabled();
     if (current === enabled) return;
@@ -1307,6 +2290,7 @@ export class BtcLtpDurableObject {
         await this.connectWebSocket();
       }
       if (!this.engineEnabled) return;
+      this.connectPrivateWebSocket();
       if (!this.alarmScheduled) {
         const existingAlarm = await this.state.storage.getAlarm();
         if (!this.engineEnabled) return;
@@ -1321,6 +2305,10 @@ export class BtcLtpDurableObject {
         }
         this.alarmScheduled = true;
       }
+      if (!this.engineEnabled) return;
+      const blockedGroups = await this.cancelStaleExchangeOrders();
+      if (!this.engineEnabled) return;
+      await this.submitPendingExchangeOrders(blockedGroups);
     })();
 
     try {
@@ -1333,8 +2321,16 @@ export class BtcLtpDurableObject {
   async stopEngine() {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (!this.privateWebSocketCredentials()) {
+      if (this.privateReconnectTimer) clearTimeout(this.privateReconnectTimer);
+      if (this.privateHeartbeatTimer) clearTimeout(this.privateHeartbeatTimer);
+    }
     this.keepAliveTimer = null;
     this.reconnectTimer = null;
+    if (!this.privateWebSocketCredentials()) {
+      this.privateReconnectTimer = null;
+      this.privateHeartbeatTimer = null;
+    }
 
     const socket = this.socket;
     this.socket = null;
@@ -1346,6 +2342,29 @@ export class BtcLtpDurableObject {
         socket.close(1000, "Engine disabled");
       } catch (error) {
         console.error("Could not close Delta WebSocket after disabling engine", error);
+      }
+    }
+
+    if (!this.privateWebSocketCredentials()) {
+      const privateSocket = this.privateSocket;
+      if (privateSocket) {
+        this.broadcastPrivateWebSocketEvent("connection_stopped", {
+          reason: "Paper engine disabled"
+        });
+      }
+      this.privateSocket = null;
+      this.privateHeartbeatAt = 0;
+      this.setPrivateWebSocketStatus("off");
+      if (
+        privateSocket &&
+        (privateSocket.readyState === WebSocket.OPEN ||
+          privateSocket.readyState === WebSocket.CONNECTING)
+      ) {
+        try {
+          privateSocket.close(1000, "Paper engine disabled");
+        } catch (error) {
+          console.error("Could not close Delta private WebSocket after disabling engine", error);
+        }
       }
     }
 
@@ -1465,6 +2484,293 @@ export class BtcLtpDurableObject {
     } catch (error) {
       console.error("Invalid Delta WebSocket message", error);
     }
+  }
+
+  connectPrivateWebSocket() {
+    const credentials = this.privateWebSocketCredentials();
+    if (!credentials) {
+      this.setPrivateWebSocketStatus("not_configured");
+      if (!this.privateCredentialsWarningLogged) {
+        this.privateCredentialsWarningLogged = true;
+        this.broadcastPrivateWebSocketEvent("credentials_missing", {
+          requiredSecrets: ["DELTA_DEMO_WS_API_KEY", "DELTA_DEMO_WS_API_SECRET"]
+        });
+      }
+      return;
+    }
+    if (
+      this.privateSocket?.readyState === WebSocket.OPEN ||
+      this.privateSocket?.readyState === WebSocket.CONNECTING ||
+      this.privateReconnectTimer
+    ) return;
+
+    this.setPrivateWebSocketStatus("connecting");
+    this.privateWebSocketLastError = null;
+    this.broadcastPrivateWebSocketEvent("connection_attempt", {
+      endpoint: "Delta Exchange Demo private WebSocket"
+    });
+
+    try {
+      const socket = new WebSocket(DELTA_DEMO_PRIVATE_WS);
+      this.privateSocket = socket;
+      socket.addEventListener("open", () => {
+        if (this.privateSocket !== socket) return;
+        this.broadcastPrivateWebSocketEvent("connection_open", {
+          endpoint: "Delta Exchange Demo private WebSocket"
+        });
+        this.setPrivateWebSocketStatus("authenticating");
+        try {
+          socket.send(JSON.stringify({ type: "enable_heartbeat" }));
+          this.broadcastPrivateWebSocketEvent("heartbeat_enabled");
+          this.resetPrivateHeartbeatTimeout(socket);
+        } catch (error) {
+          this.broadcastPrivateWebSocketEvent("heartbeat_enable_error", {
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+        this.authenticatePrivateWebSocket(
+          socket,
+          credentials.apiKey,
+          credentials.apiSecret
+        ).catch(error => {
+          if (this.privateSocket !== socket) return;
+          this.broadcastPrivateWebSocketEvent("authentication_error", {
+            error: error instanceof Error ? error.message : String(error)
+          });
+          this.privateWebSocketLastError = error instanceof Error
+            ? error.message
+            : String(error);
+          this.setPrivateWebSocketStatus("error");
+          this.schedulePrivateWebSocketReconnect(60_000);
+        });
+      });
+      socket.addEventListener("message", event => {
+        if (this.privateSocket === socket) this.handlePrivateWebSocketMessage(socket, event.data);
+      });
+      socket.addEventListener("close", event => {
+        if (this.privateSocket !== socket) return;
+        this.broadcastPrivateWebSocketEvent("connection_closed", {
+          code: event.code,
+          reason: event.reason,
+          wasClean: event.wasClean
+        });
+        this.schedulePrivateWebSocketReconnect();
+      });
+      socket.addEventListener("error", event => {
+        if (this.privateSocket !== socket) return;
+        this.privateWebSocketLastError = event.message || "WebSocket transport error";
+        this.broadcastPrivateWebSocketEvent("connection_error", {
+          message: this.privateWebSocketLastError
+        });
+        this.setPrivateWebSocketStatus("error");
+        this.schedulePrivateWebSocketReconnect();
+      });
+    } catch (error) {
+      this.privateWebSocketLastError = error instanceof Error
+        ? error.message
+        : String(error);
+      this.broadcastPrivateWebSocketEvent("connection_error", {
+        error: error instanceof Error ? error.message : String(error)
+      });
+      this.setPrivateWebSocketStatus("error");
+      this.schedulePrivateWebSocketReconnect();
+    }
+  }
+
+  async authenticatePrivateWebSocket(socket, apiKey, apiSecret) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = await signDeltaWebSocketAuth(apiSecret, String(timestamp));
+    if (
+      this.privateSocket !== socket ||
+      socket.readyState !== WebSocket.OPEN ||
+      !this.privateWebSocketCredentials()
+    ) return;
+    socket.send(JSON.stringify({
+      type: "key-auth",
+      payload: {
+        "api-key": apiKey,
+        signature,
+        timestamp
+      }
+    }));
+    this.broadcastPrivateWebSocketEvent("authentication_sent", { timestamp });
+  }
+
+  handlePrivateWebSocketMessage(socket, raw) {
+    const rawText = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+    let message;
+    try {
+      message = JSON.parse(rawText);
+    } catch (error) {
+      this.broadcastPrivateWebSocketEvent("invalid_message", {
+        error: error instanceof Error ? error.message : String(error),
+        raw: rawText.slice(0, 16_384)
+      });
+      console.error("Invalid Delta private WebSocket message", error);
+      return;
+    }
+
+    if (message.type === "heartbeat") {
+      this.resetPrivateHeartbeatTimeout(socket);
+      this.broadcastPrivateWebSocketEvent("heartbeat", { message });
+      return;
+    }
+    if (message.type === "ping") {
+      try {
+        socket.send(JSON.stringify({ type: "pong" }));
+        this.broadcastPrivateWebSocketEvent("ping_received", { message });
+      } catch (error) {
+        this.broadcastPrivateWebSocketEvent("pong_send_error", {
+          error: error instanceof Error ? error.message : String(error)
+        });
+        this.schedulePrivateWebSocketReconnect();
+      }
+      return;
+    }
+    if (message.type === "key-auth") {
+      this.broadcastPrivateWebSocketEvent(
+        message.success === true ? "authentication_succeeded" : "authentication_failed",
+        { message }
+      );
+      if (message.success !== true) {
+        this.privateWebSocketLastError = [
+          message.status,
+          message.message
+        ].filter(value => typeof value === "string" && value.length > 0).join(": ") ||
+          "Authentication failed";
+        this.setPrivateWebSocketStatus("authentication_failed");
+        this.schedulePrivateWebSocketReconnect(60_000);
+        return;
+      }
+
+      this.privateReconnectAttempts = 0;
+      this.privateWebSocketLastError = null;
+      this.setPrivateWebSocketStatus("authenticated");
+      const channels = ["orders", "positions"].map(name => ({
+        name,
+        symbols: ["BTCUSD"]
+      }));
+      try {
+        socket.send(JSON.stringify({
+          type: "subscribe",
+          payload: { channels }
+        }));
+        this.broadcastPrivateWebSocketEvent("subscription_sent", {
+          channels: ["orders", "positions"],
+          symbols: ["BTCUSD"]
+        });
+      } catch (error) {
+        this.privateWebSocketLastError = error instanceof Error
+          ? error.message
+          : String(error);
+        this.broadcastPrivateWebSocketEvent("subscription_error", {
+          error: this.privateWebSocketLastError,
+          channels: ["orders", "positions"],
+          symbols: ["BTCUSD"]
+        });
+        this.setPrivateWebSocketStatus("error");
+        this.schedulePrivateWebSocketReconnect();
+      }
+      return;
+    }
+    if (message.type === "subscriptions") {
+      const channels = Array.isArray(message.channels) ? message.channels : [];
+      const subscribedChannelNames = new Set(
+        channels
+          .filter(channel => channel && typeof channel.error !== "string")
+          .map(channel => channel.name)
+      );
+      const failedChannels = channels.filter(
+        channel => channel && typeof channel.error === "string"
+      );
+      const missingChannels = ["orders", "positions"]
+        .filter(name => !subscribedChannelNames.has(name));
+      const subscriptionFailed = failedChannels.length > 0 || missingChannels.length > 0;
+      this.privateWebSocketLastError = subscriptionFailed
+        ? failedChannels.map(channel => channel.error).join("; ") ||
+          `Missing subscriptions: ${missingChannels.join(", ")}`
+        : null;
+      this.broadcastPrivateWebSocketEvent(
+        subscriptionFailed ? "subscription_failed" : "subscription_succeeded",
+        { message, missingChannels }
+      );
+      this.setPrivateWebSocketStatus(subscriptionFailed ? "subscription_error" : "connected");
+      return;
+    }
+
+    const eventType = message.type === "orders"
+      ? "order_update"
+      : message.type === "positions"
+        ? "position_update"
+        : "private_message";
+    this.broadcastPrivateWebSocketEvent(eventType, { message }, message);
+  }
+
+  resetPrivateHeartbeatTimeout(socket) {
+    if (this.privateHeartbeatTimer) clearTimeout(this.privateHeartbeatTimer);
+    this.privateHeartbeatAt = Date.now();
+    this.privateHeartbeatTimer = setTimeout(() => {
+      if (this.privateSocket !== socket) return;
+      const elapsed = Date.now() - this.privateHeartbeatAt;
+      if (elapsed < 35_000) {
+        this.resetPrivateHeartbeatTimeout(socket);
+        return;
+      }
+      this.broadcastPrivateWebSocketEvent("heartbeat_timeout", { elapsedMs: elapsed });
+      this.privateWebSocketLastError = "Heartbeat timed out";
+      this.setPrivateWebSocketStatus("error");
+      this.schedulePrivateWebSocketReconnect();
+    }, 35_000);
+  }
+
+  schedulePrivateWebSocketReconnect(delayMs = null) {
+    if (!this.privateWebSocketCredentials() || this.privateReconnectTimer) return;
+    if (this.privateHeartbeatTimer) clearTimeout(this.privateHeartbeatTimer);
+    this.privateHeartbeatTimer = null;
+    this.privateHeartbeatAt = 0;
+
+    const socket = this.privateSocket;
+    this.privateSocket = null;
+    if (
+      socket &&
+      (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+    ) {
+      try {
+        socket.close();
+      } catch (error) {
+        console.error("Could not close Delta private WebSocket before reconnect", error);
+      }
+    }
+
+    this.privateReconnectAttempts += 1;
+    const retryDelay = delayMs ?? Math.min(
+      3_000 * (2 ** Math.min(this.privateReconnectAttempts - 1, 4)),
+      60_000
+    );
+    this.setPrivateWebSocketStatus("reconnecting");
+    this.broadcastPrivateWebSocketEvent("reconnect_scheduled", {
+      attempt: this.privateReconnectAttempts,
+      delayMs: retryDelay
+    });
+    this.privateReconnectTimer = setTimeout(() => {
+      this.privateReconnectTimer = null;
+      this.connectPrivateWebSocket();
+    }, retryDelay);
+  }
+
+  broadcastPrivateWebSocketEvent(eventType, details = {}, message = null) {
+    if (this.orderUpdatesClients.size === 0) return;
+    const event = {
+      eventType,
+      timestamp: Date.now(),
+      status: this.getPrivateWebSocketStatus(),
+      credentialSource: this.privateWebSocketCredentials()?.source ?? "none",
+      paperEngineEnabled: this.engineEnabled,
+      lastError: this.privateWebSocketLastError,
+      ...details
+    };
+    if (message !== null && event.message === undefined) event.message = message;
+    for (const send of this.orderUpdatesClients) send(event);
   }
 
   updateTicker(ticker, isTrade = false) {
@@ -1710,6 +3016,7 @@ export class BtcLtpDurableObject {
     };
     this.lastPaperLtp = ltp;
     this.lastLtpUpdatedAt = now;
+    this.scheduleExchangeProtectiveStopUpdates(ltp, now, candlesByStrategy);
     this.flushRuntimeSnapshot(now);
     this.broadcastLatest();
     this.broadcastPaperState();
@@ -1717,13 +3024,24 @@ export class BtcLtpDurableObject {
 
   openPaperPosition(order, candle, now, strategy) {
     let stopPrice;
-    if (strategy.fixedInitialStopLossPercent === undefined) {
+    if (strategy.maxInitialStopLossPercent === undefined) {
       stopPrice = order.trade_side === "long" ? candle.low : candle.high;
     } else {
-      const stopDistance = order.price * strategy.fixedInitialStopLossPercent / 100;
-      stopPrice = order.trade_side === "long"
+      const stopDistance = order.price * strategy.maxInitialStopLossPercent / 100;
+      const maxLossStop = order.trade_side === "long"
         ? order.price - stopDistance
         : order.price + stopDistance;
+      const candleExtreme = order.trade_side === "long" ? candle.low : candle.high;
+      const candleStopIsProtective = order.trade_side === "long"
+        ? candleExtreme < order.price
+        : candleExtreme > order.price;
+      stopPrice = !Number.isFinite(candleExtreme)
+        ? Number.NaN
+        : !candleStopIsProtective
+          ? maxLossStop
+          : order.trade_side === "long"
+            ? Math.max(candleExtreme, maxLossStop)
+            : Math.min(candleExtreme, maxLossStop);
     }
     const validStop = order.trade_side === "long"
       ? stopPrice < order.price
@@ -1903,6 +3221,323 @@ export class BtcLtpDurableObject {
     }
   }
 
+  scheduleExchangeProtectiveStopUpdates(ltp, now, candlesByStrategy) {
+    if (this.exchangeProtectiveStopCache.size === 0) return;
+    const task = this.manageExchangeProtectiveStops(ltp, now, candlesByStrategy);
+    this.state.waitUntil(task.catch(error => {
+      console.error("Could not manage Delta demo protective stops", error);
+    }));
+  }
+
+  async manageExchangeProtectiveStops(ltp, now, candlesByStrategy) {
+    for (const [orderKey, position] of this.exchangeProtectiveStopCache) {
+      const strategy = findPaperStrategy(position.resolution, position.pivot_lookback);
+      if (!strategy) {
+        console.error(
+          "Unknown strategy on Delta demo protective stop",
+          position.entry_order_id,
+          position.resolution,
+          position.pivot_lookback
+        );
+        continue;
+      }
+      const candleData = candlesByStrategy.get(paperStrategyKey(strategy));
+      if (!candleData) continue;
+
+      const updated = this.calculateExchangeProtectiveStop(
+        position,
+        ltp,
+        strategy,
+        candleData.candleStart,
+        candleData.completedCandle
+      );
+      const changed = [
+        "best_price",
+        "desired_stop_price",
+        "stop_mode",
+        "trail_started_candle",
+        "last_trail_candle_start"
+      ].some(field => updated[field] !== position[field]);
+      if (changed) this.exchangeProtectiveStopCache.set(orderKey, updated);
+
+      const isLong = updated.trade_side === "long";
+      const stopNeedsUpdate = updated.stop_price === null ||
+        (isLong
+          ? updated.desired_stop_price > updated.stop_price + 1e-9
+          : updated.desired_stop_price < updated.stop_price - 1e-9);
+      if (
+        stopNeedsUpdate &&
+        now >= updated.next_update_at &&
+        !this.exchangeStopUpdatesInFlight.has(orderKey)
+      ) {
+        this.exchangeStopUpdatesInFlight.add(orderKey);
+        const requestPosition = {
+          ...updated,
+          next_update_at: now + 1_000,
+          updated_at: now
+        };
+        this.exchangeProtectiveStopCache.set(orderKey, requestPosition);
+        await this.modifyExchangeProtectiveStop(requestPosition);
+        continue;
+      }
+
+      const lastSnapshotAt = this.lastExchangeStopSnapshotAt.get(orderKey) ?? 0;
+      if (changed && now - lastSnapshotAt >= POSITION_SNAPSHOT_INTERVAL_MS) {
+        this.persistExchangeProtectiveStop(updated, now);
+      }
+    }
+  }
+
+  calculateExchangeProtectiveStop(position, ltp, strategy, candleStart, completedCandle) {
+    const isLong = position.trade_side === "long";
+    const previousBestPrice = position.best_price ?? position.entry_price;
+    const bestPrice = isLong
+      ? Math.max(previousBestPrice, ltp)
+      : Math.min(previousBestPrice, ltp);
+    const favorableMovePercent =
+      (bestPrice - position.entry_price) / position.entry_price * (isLong ? 100 : -100);
+    const usesCandleTrail = position.trail_type === "candle";
+    const breakEvenReached = !usesCandleTrail &&
+      strategy.breakEvenAtPercent !== null &&
+      favorableMovePercent + 1e-9 >= strategy.breakEvenAtPercent;
+    const trailingReached = favorableMovePercent + 1e-9 >= (
+      usesCandleTrail
+        ? strategy.candleTrailingStartAtPercent
+        : strategy.trailingStartAtPercent
+    );
+    const candleBreakevenReached = usesCandleTrail &&
+      strategy.candleBreakevenAtPercent !== undefined &&
+      favorableMovePercent + 1e-9 >= strategy.candleBreakevenAtPercent;
+    let stopMode = position.stop_mode;
+    let desiredStopPrice = position.desired_stop_price ?? position.stop_price;
+    let trailStartedCandle = position.trail_started_candle;
+    let lastTrailCandleStart = position.last_trail_candle_start;
+
+    if (usesCandleTrail) {
+      if (stopMode === "initial" && candleBreakevenReached) {
+        stopMode = "breakeven";
+      }
+      if (stopMode !== "candle_trailing" && trailingReached) {
+        stopMode = "candle_trailing";
+        trailStartedCandle = candleStart;
+      } else if (position.stop_mode === "candle_trailing" && completedCandle) {
+        const updatedPosition = this.applyCompletedCandleToPosition({
+          ...position,
+          best_price: bestPrice,
+          stop_price: desiredStopPrice,
+          trail_started_candle: trailStartedCandle,
+          last_trail_candle_start: lastTrailCandleStart
+        }, completedCandle);
+        desiredStopPrice = updatedPosition.stop_price;
+        lastTrailCandleStart = updatedPosition.last_trail_candle_start;
+      }
+    } else {
+      if (stopMode === "initial" && breakEvenReached) {
+        stopMode = "breakeven";
+        desiredStopPrice = isLong
+          ? Math.max(desiredStopPrice, position.entry_price)
+          : Math.min(desiredStopPrice, position.entry_price);
+      }
+
+      if (trailingReached) {
+        stopMode = "trailing";
+        const trailDistance = strategy.trailingDistancePercent / 100;
+        const trailingStop = isLong
+          ? bestPrice * (1 - trailDistance)
+          : bestPrice * (1 + trailDistance);
+        desiredStopPrice = isLong
+          ? Math.max(desiredStopPrice, trailingStop)
+          : Math.min(desiredStopPrice, trailingStop);
+      }
+    }
+
+    desiredStopPrice = applyCandleProfitLock(
+      desiredStopPrice,
+      position.entry_price,
+      favorableMovePercent,
+      isLong,
+      strategy.candleBreakevenAtPercent,
+      0
+    );
+    desiredStopPrice = applyCandleProfitLock(
+      desiredStopPrice,
+      position.entry_price,
+      favorableMovePercent,
+      isLong,
+      strategy.candleProfitLockAtPercent,
+      strategy.candleProfitLockToPercent
+    );
+
+    return {
+      ...position,
+      best_price: bestPrice,
+      desired_stop_price: desiredStopPrice,
+      stop_mode: stopMode,
+      trail_started_candle: trailStartedCandle,
+      last_trail_candle_start: lastTrailCandleStart
+    };
+  }
+
+  async modifyExchangeProtectiveStop(position) {
+    const orderKey = String(position.entry_order_id);
+    try {
+      const recordFailure = error => {
+        const latestPosition = this.exchangeProtectiveStopCache.get(orderKey);
+        if (!latestPosition) return;
+        const now = Date.now();
+        const failedPosition = {
+          ...latestPosition,
+          next_update_at: now + 5_000,
+          last_stop_error: error,
+          updated_at: now
+        };
+        this.exchangeProtectiveStopCache.set(orderKey, failedPosition);
+        this.persistExchangeProtectiveStop(failedPosition, now);
+        console.error(
+          "Delta demo trailing stop update failed",
+          position.entry_order_id,
+          position.stop_order_id,
+          error
+        );
+      };
+
+      const apiKey = this.env?.DELTA_DEMO_API_KEY?.trim();
+      if (!apiKey) {
+        recordFailure("Delta demo API key is not configured on this Worker");
+        return;
+      }
+
+      const currentPosition = this.exchangeProtectiveStopCache.get(orderKey);
+      if (!currentPosition) return;
+      const currentPrice = numberOrNull(this.latest?.ltp);
+      const stopUpdate = calculateExchangeStopUpdatePrice(
+        currentPosition.desired_stop_price,
+        currentPosition.stop_price,
+        currentPrice,
+        currentPosition.trade_side === "long"
+      );
+      if (!stopUpdate) {
+        recordFailure(
+          currentPrice === null
+            ? "Cannot validate trailing stop without a current BTCUSD price"
+            : "Crossed trailing stop cannot be rebased without loosening the active stop"
+        );
+        return;
+      }
+
+      const updatePosition = {
+        ...currentPosition,
+        desired_stop_price: stopUpdate.stopPrice
+      };
+      if (stopUpdate.rebased) {
+        this.exchangeProtectiveStopCache.set(orderKey, updatePosition);
+        console.warn(
+          "Rebased crossed Delta demo trailing stop",
+          position.entry_order_id,
+          position.stop_order_id,
+          currentPrice,
+          currentPosition.desired_stop_price,
+          stopUpdate.stopPrice
+        );
+      }
+
+      let upstream;
+      try {
+        upstream = await fetch(
+          `${DELTA_DEMO_ORDER_API}/${encodeURIComponent(String(updatePosition.stop_order_id))}/stop-loss`,
+          {
+            method: "PUT",
+            headers: {
+              accept: "application/json",
+              "content-type": "application/json",
+              "x-api-key": apiKey
+            },
+            body: JSON.stringify({
+              stop_limit_price: String(updatePosition.desired_stop_price),
+              size: updatePosition.size
+            })
+          }
+        );
+      } catch (requestError) {
+        recordFailure(requestError instanceof Error
+          ? requestError.message
+          : "Gateway request failed");
+        return;
+      }
+
+      let responseText;
+      try {
+        responseText = await upstream.text();
+      } catch (readError) {
+        recordFailure(readError instanceof Error
+          ? readError.message
+          : "Could not read gateway response");
+        return;
+      }
+      let responseBody;
+      try {
+        responseBody = JSON.parse(responseText);
+      } catch {
+        recordFailure("Stop-loss modification gateway returned invalid JSON");
+        return;
+      }
+      if (
+        !upstream.ok ||
+        responseBody?.success !== true ||
+        (responseBody?.source_order_id !== undefined &&
+          Number(responseBody.source_order_id) !== Number(position.entry_order_id))
+      ) {
+        recordFailure(typeof responseBody?.error === "string"
+          ? responseBody.error
+          : `Stop-loss modification returned HTTP ${upstream.status}`);
+        return;
+      }
+
+      const latestPosition = this.exchangeProtectiveStopCache.get(orderKey);
+      if (!latestPosition) return;
+      const resultStopOrderId = Number(responseBody?.result?.id);
+      const now = Date.now();
+      const updatedPosition = {
+        ...latestPosition,
+        stop_order_id: Number.isSafeInteger(resultStopOrderId) && resultStopOrderId > 0
+          ? resultStopOrderId
+          : latestPosition.stop_order_id,
+        stop_price: updatePosition.desired_stop_price,
+        next_update_at: now + 1_000,
+        last_stop_error: null,
+        updated_at: now
+      };
+      this.exchangeProtectiveStopCache.set(orderKey, updatedPosition);
+      this.persistExchangeProtectiveStop(updatedPosition, now);
+    } finally {
+      this.exchangeStopUpdatesInFlight.delete(orderKey);
+    }
+  }
+
+  persistExchangeProtectiveStop(position, now) {
+    this.sql.exec(
+      `UPDATE exchange_protective_stops
+       SET stop_order_id = ?, stop_price = ?, desired_stop_price = ?, best_price = ?,
+           stop_mode = ?, trail_type = ?, trail_started_candle = ?,
+           last_trail_candle_start = ?, next_update_at = ?, last_stop_error = ?,
+           updated_at = ?
+       WHERE entry_order_id = ? AND status = 'active'`,
+      position.stop_order_id,
+      position.stop_price,
+      position.desired_stop_price,
+      position.best_price,
+      position.stop_mode,
+      position.trail_type,
+      position.trail_started_candle,
+      position.last_trail_candle_start,
+      position.next_update_at,
+      position.last_stop_error,
+      now,
+      position.entry_order_id
+    );
+    this.lastExchangeStopSnapshotAt.set(String(position.entry_order_id), now);
+  }
+
   managePaperStop(position, ltp, now, strategy, candleStart, completedCandle) {
     const previousBestPrice = position.best_price ?? position.entry_price;
     const isLong = position.trade_side === "long";
@@ -1920,6 +3555,9 @@ export class BtcLtpDurableObject {
         ? strategy.candleTrailingStartAtPercent
         : strategy.trailingStartAtPercent
     );
+    const candleBreakevenReached = usesCandleTrail &&
+      strategy.candleBreakevenAtPercent !== undefined &&
+      favorableMovePercent + 1e-9 >= strategy.candleBreakevenAtPercent;
     const previousMode = position.stop_mode;
     let stopMode = previousMode;
     let stopPrice = position.stop_price;
@@ -1927,6 +3565,9 @@ export class BtcLtpDurableObject {
     let lastTrailCandleStart = position.last_trail_candle_start;
 
     if (usesCandleTrail) {
+      if (stopMode === "initial" && candleBreakevenReached) {
+        stopMode = "breakeven";
+      }
       if (stopMode !== "candle_trailing" && trailingReached) {
         stopMode = "candle_trailing";
         trailStartedCandle = candleStart;
@@ -1961,6 +3602,23 @@ export class BtcLtpDurableObject {
       }
     }
 
+    stopPrice = applyCandleProfitLock(
+      stopPrice,
+      position.entry_price,
+      favorableMovePercent,
+      isLong,
+      strategy.candleBreakevenAtPercent,
+      0
+    );
+    stopPrice = applyCandleProfitLock(
+      stopPrice,
+      position.entry_price,
+      favorableMovePercent,
+      isLong,
+      strategy.candleProfitLockAtPercent,
+      strategy.candleProfitLockToPercent
+    );
+
     const bestChanged = bestPrice !== position.best_price;
     const stopChanged = stopPrice !== position.stop_price;
     const modeChanged = stopMode !== previousMode;
@@ -1980,13 +3638,27 @@ export class BtcLtpDurableObject {
     if (modeChanged) {
       this.state.storage.transactionSync(() => {
         this.persistPositionSnapshot(managedPosition, now);
-        if (usesCandleTrail && modeChanged) {
+        if (
+          usesCandleTrail &&
+          previousMode === "initial" &&
+          candleBreakevenReached
+        ) {
+          this.recordPaperEvent("breakeven_activated", position.level_key, position.id, {
+            stopPrice: position.entry_price,
+            bestPrice
+          }, now);
+        }
+        if (
+          usesCandleTrail &&
+          stopMode === "candle_trailing" &&
+          previousMode !== "candle_trailing"
+        ) {
           this.recordPaperEvent("trailing_activated", position.level_key, position.id, {
             trailingStartAtPercent: strategy.candleTrailingStartAtPercent,
             trailingMode: "completed_1m_candle",
             candleStart
           }, now);
-        } else if (previousMode === "initial" && breakEvenReached) {
+        } else if (!usesCandleTrail && previousMode === "initial" && breakEvenReached) {
           this.recordPaperEvent("breakeven_activated", position.level_key, position.id, {
             stopPrice: position.entry_price,
             bestPrice
@@ -2013,7 +3685,8 @@ export class BtcLtpDurableObject {
     const grossPnlUsd = (exitPrice - position.entry_price) *
       position.quantity_btc * direction;
     const outcome = grossPnlUsd < 0 ? "loss" : grossPnlUsd > 0 ? "profit" : "breakeven";
-    const exitReason = position.stop_mode === "trailing"
+    const exitReason = position.stop_mode === "trailing" ||
+      position.stop_mode === "candle_trailing"
       ? "trailing_stop"
       : position.stop_mode === "breakeven"
         ? "breakeven_stop"
@@ -2219,7 +3892,11 @@ export class BtcLtpDurableObject {
            SET status = 'pending', price = ?, pivot_time = ?, zone_top = ?,
                zone_bottom = ?, updated_at = ?
            WHERE id = ? AND order_type = 'entry' AND status = 'cancelled'
-             AND executed_at IS NULL`,
+             AND executed_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM exchange_order_attempts
+               WHERE source_order_id = paper_orders.id
+             )`,
           swing.level,
           swing.pivotTime,
           swing.zoneTop,
@@ -2346,6 +4023,7 @@ export class BtcLtpDurableObject {
       feed: !this.engineEnabled
         ? "off"
         : this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting",
+      orderUpdates: this.getPrivateWebSocketStatus(),
       symbol: "BTCUSD",
       ltp,
       strategy: {
@@ -2368,7 +4046,7 @@ export class BtcLtpDurableObject {
             ? strategy.trailingDistancePercent
             : null,
           candleTrailingStartAtPercent: strategy.candleTrailingStartAtPercent ?? null,
-          fixedInitialStopLossPercent: strategy.fixedInitialStopLossPercent ?? null
+          maxInitialStopLossPercent: strategy.maxInitialStopLossPercent ?? null
         })),
         target: "No fixed target; close the full position when the stop is hit",
         sizePerSignal: "0.118 BTC for each setup signal; positions may overlap",
@@ -2429,6 +4107,7 @@ export class BtcLtpDurableObject {
       feed: !this.engineEnabled
         ? "off"
         : this.socket?.readyState === WebSocket.OPEN ? "connected" : "connecting",
+      orderUpdates: this.getPrivateWebSocketStatus(),
       pendingOrders: [...this.pendingEntryCache.values()],
       openPositions
     };
@@ -2513,6 +4192,60 @@ export class BtcLtpDurableObject {
     });
   }
 
+  async createPrivateWebSocketSseResponse(request) {
+    const enabled = await this.getEngineEnabled();
+    const { readable, writable } = new TransformStream();
+    const writer = writable.getWriter();
+    const encoder = new TextEncoder();
+    let closed = false;
+    let keepAliveTimer = null;
+
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      this.orderUpdatesClients.delete(send);
+      if (keepAliveTimer) clearInterval(keepAliveTimer);
+      try {
+        await writer.close();
+      } catch {
+        return;
+      }
+    };
+    const send = async event => {
+      if (closed) return;
+      try {
+        await writer.write(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      } catch {
+        await close();
+      }
+    };
+
+    this.orderUpdatesClients.add(send);
+    await send({
+      eventType: "connection_status",
+      timestamp: Date.now(),
+      status: this.getPrivateWebSocketStatus(),
+      credentialSource: this.privateWebSocketCredentials()?.source ?? "none",
+      paperEngineEnabled: enabled,
+      lastError: this.privateWebSocketLastError
+    });
+    keepAliveTimer = setInterval(() => {
+      if (closed) return;
+      writer.write(encoder.encode(": keepalive\n\n")).catch(close);
+    }, 15_000);
+    request.signal?.addEventListener("abort", () => close());
+    if (enabled || this.privateWebSocketCredentials()) this.connectPrivateWebSocket();
+
+    return new Response(readable, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store, no-transform",
+        "connection": "keep-alive",
+        "x-content-type-options": "nosniff"
+      }
+    });
+  }
+
   startKeepAlive() {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
     this.keepAliveTimer = setInterval(() => {
@@ -2576,6 +4309,242 @@ function jsonResponse(value, status = 200, extraHeaders = {}) {
   });
 }
 
+const ORDER_UPDATES_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Delta Demo Order Updates</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(circle at top, #18324d, #080d14 55%); color: #eef6ff; }
+    main { width: min(1100px, calc(100% - 32px)); margin: 36px auto; padding: 28px; border: 1px solid #ffffff20; border-radius: 20px; background: #0d1624ed; box-shadow: 0 24px 80px #0008; }
+    header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 16px; }
+    .eyebrow { color: #87a4c2; letter-spacing: .16em; font-size: 13px; text-transform: uppercase; }
+    h1 { margin: 8px 0 0; font-size: clamp(24px, 5vw, 32px); }
+    nav { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 16px; }
+    a { color: #85c7ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .badge { display: inline-flex; gap: 9px; align-items: center; padding: 9px 12px; border: 1px solid #ffffff25; border-radius: 999px; color: #f5d38b; font-size: 13px; font-weight: 700; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #f5b642; }
+    .dot.live { background: #52d9a2; box-shadow: 0 0 12px #52d9a2; }
+    .dot.error { background: #ff7777; }
+    .notice { margin: 22px 0; padding: 14px 16px; border: 1px solid #ffffff18; border-radius: 10px; background: #142337; color: #a9bdd3; line-height: 1.5; }
+    .events { display: grid; gap: 10px; }
+    .event { padding: 13px 15px; border: 1px solid #ffffff18; border-radius: 10px; background: #101b2a; }
+    .event-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .event-type { color: #eef6ff; font-weight: 700; overflow-wrap: anywhere; }
+    time { color: #87a4c2; font-size: 12px; }
+    pre { margin: 0; color: #a9bdd3; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    #empty { padding: 24px; color: #87a4c2; text-align: center; border: 1px dashed #ffffff25; border-radius: 10px; }
+    .credentials { margin: 22px 0; padding: 18px; border: 1px solid #ffffff18; border-radius: 12px; background: #142337; }
+    .credentials h2 { margin: 0 0 12px; font-size: 18px; }
+    .credential-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: end; }
+    .credential-form label { display: grid; gap: 7px; color: #a9bdd3; font-size: 13px; }
+    .credential-form input { width: 100%; padding: 10px 12px; border: 1px solid #ffffff30; border-radius: 8px; background: #080d14; color: #eef6ff; font: inherit; }
+    button { border: 1px solid #ffffff30; border-radius: 8px; padding: 9px 13px; background: #18324d; color: #eef6ff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    .credential-note { margin: 10px 0; color: #87a4c2; font-size: 13px; line-height: 1.5; }
+    #connection-message, #last-error { color: #f5d38b; }
+    @media (max-width: 600px) { main { padding: 20px 14px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <div class="eyebrow">Delta Exchange Demo · Private WebSocket</div>
+        <h1>Order and position updates</h1>
+        <nav><a href="/">Live price</a><a href="/candles">24-hour candles</a><a href="/paper">Paper trades</a><a href="/database">SQLite data</a></nav>
+      </div>
+      <span class="badge"><span id="status-dot" class="dot"></span><span id="status">Connecting to monitor…</span></span>
+    </header>
+    <div class="notice">
+      Live WebSocket messages are streamed to this page only and are not saved. The monitor does not
+      start the paper engine. Its private WebSocket can connect independently of the paper engine
+      when temporary credentials or Worker secrets are available.
+    </div>
+    <section class="credentials">
+      <h2>Connect Delta Demo WebSocket</h2>
+      <p class="credential-note">Connection: <strong id="connection-status">Checking…</strong> · Credentials: <strong id="credential-source">—</strong></p>
+      <p id="last-error" class="credential-note" role="status" aria-live="polite"></p>
+      <form id="credentials-form" class="credential-form">
+        <label>API key
+          <input id="api-key" type="password" maxlength="512" autocomplete="off" spellcheck="false" required disabled>
+        </label>
+        <label>API secret
+          <input id="api-secret" type="password" maxlength="512" autocomplete="off" spellcheck="false" required disabled>
+        </label>
+        <div>
+          <button id="connect" type="submit" disabled>Connect WebSocket</button>
+          <button id="clear" type="button" hidden disabled>Clear temporary credentials</button>
+        </div>
+      </form>
+      <p id="connection-message" class="credential-note" role="status" aria-live="polite"></p>
+      <p class="credential-note">Temporary credentials are held in server memory only, not saved to SQLite or browser storage, and are lost if the Durable Object restarts. Worker secrets are used when temporary credentials are cleared. Connecting here does not start the paper engine or place orders.</p>
+    </section>
+    <section id="events" class="events" aria-live="polite">
+      <div id="empty">Waiting for live WebSocket events…</div>
+    </section>
+  </main>
+  <script>
+    const status = document.querySelector("#status");
+    const statusDot = document.querySelector("#status-dot");
+    const events = document.querySelector("#events");
+    const empty = document.querySelector("#empty");
+    const form = document.querySelector("#credentials-form");
+    const apiKeyInput = document.querySelector("#api-key");
+    const apiSecretInput = document.querySelector("#api-secret");
+    const connectButton = document.querySelector("#connect");
+    const clearButton = document.querySelector("#clear");
+    const connectionMessage = document.querySelector("#connection-message");
+    const maxEvents = 200;
+    const source = new EventSource("/api/order-updates/events");
+
+    function setControlsEnabled(enabled) {
+      apiKeyInput.disabled = !enabled;
+      apiSecretInput.disabled = !enabled;
+      connectButton.disabled = !enabled;
+      clearButton.disabled = !enabled;
+    }
+
+    function setStatus(value) {
+      status.textContent = value.replaceAll("_", " ");
+      document.querySelector("#connection-status").textContent = value.replaceAll("_", " ");
+      statusDot.classList.toggle("live", value === "connected" || value === "subscribed");
+      statusDot.classList.toggle("error", value === "error" || value === "authentication_failed" || value === "not_configured");
+    }
+
+    function updateConfiguration(state) {
+      if (typeof state.status === "string") setStatus(state.status);
+      if (typeof state.credentialSource === "string") {
+        document.querySelector("#credential-source").textContent =
+          state.credentialSource === "temporary"
+            ? "temporary server memory"
+            : state.credentialSource === "worker_secrets"
+              ? "Worker secrets"
+              : "not configured";
+        clearButton.hidden = state.credentialSource !== "temporary";
+      }
+      if ("lastError" in state) {
+        document.querySelector("#last-error").textContent = state.lastError || "";
+      }
+    }
+
+    function appendEvent(event) {
+      updateConfiguration(event);
+      if (empty.isConnected) empty.remove();
+      const card = document.createElement("article");
+      card.className = "event";
+      const head = document.createElement("div");
+      head.className = "event-head";
+      const label = document.createElement("span");
+      label.className = "event-type";
+      label.textContent = event.eventType || "WebSocket event";
+      const timestamp = document.createElement("time");
+      timestamp.dateTime = new Date(event.timestamp || Date.now()).toISOString();
+      timestamp.textContent = new Date(event.timestamp || Date.now()).toLocaleString();
+      const details = document.createElement("pre");
+      const rest = { ...event };
+      delete rest.eventType;
+      delete rest.timestamp;
+      details.textContent = JSON.stringify(rest, null, 2);
+      head.append(label, timestamp);
+      card.append(head, details);
+      events.prepend(card);
+      while (events.children.length > maxEvents) events.lastElementChild.remove();
+    }
+
+    source.onmessage = message => {
+      try {
+        appendEvent(JSON.parse(message.data));
+      } catch {
+        setStatus("invalid event received");
+      }
+    };
+    source.onerror = () => {
+      setStatus("monitor stream reconnecting");
+      connectionMessage.textContent = "Status stream reconnecting…";
+    };
+    source.onopen = () => { connectionMessage.textContent = ""; };
+
+    async function loadConfiguration() {
+      try {
+        const response = await fetch("/api/order-updates/connection", {
+          cache: "no-store",
+          credentials: "same-origin"
+        });
+        const result = await response.json();
+        if (response.status === 401) {
+          setControlsEnabled(false);
+          connectionMessage.textContent = "Admin session expired. Sign in again to manage credentials.";
+          return;
+        }
+        if (!response.ok) throw new Error(result.error || "Could not load WebSocket settings");
+        setControlsEnabled(true);
+        updateConfiguration(result);
+      } catch (error) {
+        connectionMessage.textContent = error.message;
+      }
+    }
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      connectionMessage.textContent = "";
+      let apiKey = apiKeyInput.value.trim();
+      let apiSecret = apiSecretInput.value.trim();
+      apiKeyInput.value = "";
+      apiSecretInput.value = "";
+      connectButton.disabled = true;
+      try {
+        const response = await fetch("/api/order-updates/connection", {
+          method: "POST",
+          cache: "no-store",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ apiKey, apiSecret })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Could not connect WebSocket");
+        updateConfiguration(result);
+        connectionMessage.textContent = "Connection started.";
+      } catch (error) {
+        connectionMessage.textContent = error.message;
+      } finally {
+        apiKey = "";
+        apiSecret = "";
+        apiKeyInput.value = "";
+        apiSecretInput.value = "";
+        setControlsEnabled(true);
+      }
+    });
+
+    clearButton.addEventListener("click", async () => {
+      clearButton.disabled = true;
+      connectionMessage.textContent = "";
+      try {
+        const response = await fetch("/api/order-updates/connection", {
+          method: "DELETE",
+          cache: "no-store",
+          credentials: "same-origin"
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Could not clear temporary credentials");
+        updateConfiguration(result);
+        connectionMessage.textContent = "Temporary credentials cleared.";
+      } catch (error) {
+        connectionMessage.textContent = error.message;
+      } finally {
+        setControlsEnabled(true);
+      }
+    });
+
+    loadConfiguration();
+  </script>
+</body>
+</html>`;
+
 const INDEX_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -2606,7 +4575,7 @@ const INDEX_HTML = `<!doctype html>
   <main>
     <div class="eyebrow">Delta Exchange</div>
     <h1>BTCUSD Perpetual LTP</h1>
-    <nav><a href="/">Live price</a><a href="/candles">Last 24 hours · 1 minute</a><a href="/paper">Paper trades</a><a href="/database">SQLite data</a></nav>
+    <nav><a href="/">Live price</a><a href="/candles">Last 24 hours · 1 minute</a><a href="/paper">Paper trades</a><a href="/order-updates">Order updates</a><a href="/database">SQLite data</a></nav>
     <div class="engine-control">
       <div>
         <strong id="engine-state">Checking engine…</strong>
@@ -2758,7 +4727,7 @@ const CANDLES_HTML = `<!doctype html>
       <div>
         <div class="eyebrow">Delta Exchange · BTCUSD Perpetual</div>
         <h1>Last 24 hours · 1-minute candles</h1>
-        <nav><a href="/">Live price</a><a href="/candles">24-hour candles</a><a href="/paper">Paper trades</a><a href="/database">SQLite data</a></nav>
+        <nav><a href="/">Live price</a><a href="/candles">24-hour candles</a><a href="/paper">Paper trades</a><a href="/order-updates">Order updates</a><a href="/database">SQLite data</a></nav>
       </div>
       <div class="actions">
         <span id="updated" aria-live="polite">Loading candles…</span>
@@ -2988,7 +4957,7 @@ const PAPER_HTML = `<!doctype html>
       <div>
         <div class="eyebrow">BTCUSD · Durable Object SQLite</div>
         <h1>Paper trading</h1>
-        <nav><a href="/">Live price</a><a href="/candles">24-hour candles</a><a href="/database">SQLite data</a></nav>
+        <nav><a href="/">Live price</a><a href="/candles">24-hour candles</a><a href="/order-updates">Order updates</a><a href="/database">SQLite data</a></nav>
       </div>
       <div class="actions">
         <span class="muted" id="updated" aria-live="polite">Not refreshed yet</span>
@@ -2997,11 +4966,14 @@ const PAPER_HTML = `<!doctype html>
       </div>
     </header>
     <div class="notice">
-      No exchange orders are submitted. Two independent setups run: 15-minute/14-pivot uses the
+      Paper positions are simulated; when enabled and configured, demo entry orders are also
+      submitted. Two independent setups run: 15-minute/14-pivot uses the
       trigger candle's low/high as its initial stop, moves to entry at +0.50%, then trails 0.50% from
-      best LTP after +0.90%; new 1-minute/14-pivot positions use a fixed 0.25% stop from entry, then
-      after +0.40% trail by each completed 1-minute candle's low (long) or high (short), only
-      tightening the stop. Already-open 1-minute positions keep their existing stop rules. Only the
+      best LTP after +0.90%; new 1-minute/14-pivot positions use the entry candle's low (long) or
+      high (short) as the initial stop, capped at 0.20% risk from entry. If that candle extreme is
+      not protective, the 0.20% cap is used. After +0.40%, candle trailing uses each completed
+      1-minute candle's low (long) or high (short), only tightening the stop. Already-open
+      1-minute positions keep their existing stop rules. Only the
       latest unbroken high and low per setup remain pending;
       older pending entries are canceled. Existing positions continue independently. There is no
       fixed target; each full position exits by its stop. Each signal uses 0.118 BTC (118 contracts)
@@ -3256,7 +5228,10 @@ const LOGIN_HTML = `<!doctype html>
         const result = await response.json();
         password.value = "";
         if (!response.ok) throw new Error(result.error || "Login failed");
-        location.replace("/database");
+        const destination = new URLSearchParams(location.search).get("next") === "/paper"
+          ? "/paper"
+          : "/database";
+        location.replace(destination);
       } catch (loginError) {
         error.textContent = loginError.message;
       } finally {
@@ -3316,7 +5291,7 @@ const DATABASE_HTML = `<!doctype html>
       <div>
         <div class="eyebrow">BTCUSD · Durable Object SQLite</div>
         <h1>Database records</h1>
-        <nav><a href="/">Live price</a><a href="/candles">24-hour candles</a><a href="/paper">Paper trades</a></nav>
+        <nav><a href="/">Live price</a><a href="/candles">24-hour candles</a><a href="/paper">Paper trades</a><a href="/order-updates">Order updates</a></nav>
       </div>
     </header>
     <div class="notice">
