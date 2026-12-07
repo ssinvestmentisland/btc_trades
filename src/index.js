@@ -5,6 +5,7 @@ const DELTA_WS = "wss://public-socket.india.delta.exchange";
 const DELTA_DEMO_ORDER_API = "https://trade.brinto.in/api/delta-demo/orders";
 const DELTA_DEMO_PRODUCT_ID = 84;
 const DELTA_DEMO_MAX_ORDER_SIZE = 118;
+const DELTA_DEMO_ENTRY_LIMIT_BUFFER_POINTS = 10;
 const MIN_INITIAL_STOP_LOSS_PERCENT = 0.05;
 const CROSSED_STOP_REBASE_BUFFER_PERCENT = 0.02;
 const PAPER_CONFIG = Object.freeze({
@@ -353,8 +354,42 @@ export function applyCandleProfitLock(
     : Math.min(stopPrice, lockStopPrice);
 }
 
+export function calculateDeltaDemoEntryLimitPrice(stopPrice, side) {
+  if (!Number.isFinite(stopPrice) || stopPrice <= 0) {
+    throw new RangeError("Entry stop price must be positive");
+  }
+  if (side !== "buy" && side !== "sell") {
+    throw new TypeError("Entry side must be buy or sell");
+  }
+  const limitPrice = stopPrice + (
+    side === "buy"
+      ? DELTA_DEMO_ENTRY_LIMIT_BUFFER_POINTS
+      : -DELTA_DEMO_ENTRY_LIMIT_BUFFER_POINTS
+  );
+  if (limitPrice <= 0) {
+    throw new RangeError("Entry limit price must be positive");
+  }
+  return limitPrice;
+}
+
+export function calculateDeltaDemoStopLimitPrice(stopPrice, isLong) {
+  if (!Number.isFinite(stopPrice) || stopPrice <= 0) {
+    throw new RangeError("Protective stop price must be positive");
+  }
+  const limitPrice = stopPrice + (
+    isLong
+      ? -DELTA_DEMO_ENTRY_LIMIT_BUFFER_POINTS
+      : DELTA_DEMO_ENTRY_LIMIT_BUFFER_POINTS
+  );
+  if (limitPrice <= 0) {
+    throw new RangeError("Protective stop limit price must be positive");
+  }
+  return limitPrice;
+}
+
 function paperOrderToDeltaDemoOrder(order) {
   const strategy = `${order.resolution}${order.pivot_lookback}`;
+  const limitPrice = calculateDeltaDemoEntryLimitPrice(order.price, order.order_side);
   return {
     product_id: DELTA_DEMO_PRODUCT_ID,
     product_symbol: "BTCUSD",
@@ -366,7 +401,7 @@ function paperOrderToDeltaDemoOrder(order) {
     order_type: "limit_order",
     stop_order_type: "stop_loss_order",
     stop_price: String(order.price),
-    limit_price: String(order.price),
+    limit_price: String(limitPrice),
     stop_trigger_method: "last_traded_price",
     time_in_force: "gtc",
     post_only: true,
@@ -1124,6 +1159,13 @@ export class BtcLtpDurableObject {
     ) {
       return jsonResponse({ error: "Entry candle did not produce a protective stop price" }, 422);
     }
+    let stopLimitPrice;
+    try {
+      stopLimitPrice = calculateDeltaDemoStopLimitPrice(stopPrice, isLong);
+    } catch (error) {
+      console.error("Could not calculate Delta demo protective stop limit", eventOrderId, error);
+      return jsonResponse({ error: "Could not calculate a valid protective stop limit price" }, 422);
+    }
 
     const apiKey = this.env?.DELTA_DEMO_API_KEY?.trim();
     if (!apiKey) {
@@ -1142,7 +1184,8 @@ export class BtcLtpDurableObject {
           },
           body: JSON.stringify({
             size: filledSize,
-            stop_limit_price: String(stopPrice)
+            stop_price: String(stopPrice),
+            limit_price: String(stopLimitPrice)
           })
         }
       );
@@ -2937,6 +2980,16 @@ export class BtcLtpDurableObject {
         ...currentPosition,
         desired_stop_price: stopUpdate.stopPrice
       };
+      let stopLimitPrice;
+      try {
+        stopLimitPrice = calculateDeltaDemoStopLimitPrice(
+          updatePosition.desired_stop_price,
+          updatePosition.trade_side === "long"
+        );
+      } catch (error) {
+        recordFailure(error instanceof Error ? error.message : "Invalid protective stop limit price");
+        return;
+      }
       if (stopUpdate.rebased) {
         this.exchangeProtectiveStopCache.set(orderKey, updatePosition);
         console.warn(
@@ -2961,7 +3014,8 @@ export class BtcLtpDurableObject {
               "x-api-key": apiKey
             },
             body: JSON.stringify({
-              stop_limit_price: String(updatePosition.desired_stop_price),
+              stop_price: String(updatePosition.desired_stop_price),
+              limit_price: String(stopLimitPrice),
               size: updatePosition.size
             })
           }
